@@ -24,7 +24,25 @@ cargo build --release --locked
 
 要查看远程主机的会话，运行 `./target/release/helmrctl --host build-server sessions`，将 `build-server` 换成 SSH 别名。
 
-`./target/release/helmr-core stop` 会停止后台服务并中断运行中的任务。
+## 更新正在运行的后台
+
+`helmr-core` 负责启停本机服务，`helmrctl` 负责管理会话。重新编译后，已启动的后台仍会运行旧代码。在本仓库根目录用最新源码构建并检查状态。
+
+```sh
+cargo build --release --locked
+./target/release/helmr-core status
+```
+
+**停止服务会中断任务。** 先保存桌面端草稿并退出应用。确认 `running` 为 `0` 且没有需要保留的活动会话后，依次执行以下命令。如果当前没有后台进程，跳过 `stop`。
+
+```sh
+./target/release/helmr-core stop
+./target/release/helmr-core daemon --detach
+./target/release/helmr-core status
+./target/release/helmrctl providers
+```
+
+`providers` 返回 `"completions":true` 表示后台支持文件、命令和技能补全。对于远程项目，需在对应主机更新并重启服务。重新连接后可用 `./target/release/helmrctl --host build-server providers` 验证，将 `build-server` 换成 SSH 别名。
 
 ## 数据目录
 

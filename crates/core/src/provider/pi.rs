@@ -4,7 +4,11 @@ use crate::{id, ipc::bounded_frame};
 use anyhow::{Context, Result, ensure};
 use helmr_protocol::{Kind, MAX_TEXT, State, Summary};
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{io::BufReader, process::Command, sync::mpsc, time::timeout};
 
 // Pi echoes user images in several lifecycle events. Only the child pipe needs
@@ -52,6 +56,38 @@ async fn rpc(
     .context("Pi 应用配置超时")?
 }
 
+fn command(path: &Path, cwd: &Path) -> Result<Command> {
+    let mut cmd = Command::new(path);
+    cmd.current_dir(cwd).args([
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--no-extensions",
+        "--no-mcp",
+        "--no-approve",
+        "--offline",
+        "--tools",
+        "read,grep,find,ls",
+    ]);
+    // GUI launches may not inherit the directory of the Node interpreter.
+    cmd.env("PATH", std::env::join_paths(crate::agent_dirs(true))?);
+    Ok(cmd)
+}
+
+pub(super) async fn commands(path: &Path, cwd: &Path) -> Result<Value> {
+    let mut server = super::AppServer::launch(&mut command(path, cwd)?)?;
+    let mut data = rpc(
+        &mut server.stdin,
+        &mut server.stdout,
+        &mut server.buf,
+        json!({"id":id(), "type":"get_commands"}),
+    )
+    .await?;
+    data.get_mut("commands")
+        .map(Value::take)
+        .context("missing Pi commands")
+}
+
 pub(super) async fn run(
     sink: &Sink,
     mut rx: mpsc::Receiver<Input>,
@@ -64,22 +100,8 @@ pub(super) async fn run(
         .context("Pi 未指定供应商")?
         .model_provider;
     let mut model = summary.model.context("Pi 未指定模型")?;
-    let mut cmd = Command::new(&path);
-    cmd.current_dir(&summary.cwd).args([
-        "--mode",
-        "rpc",
-        "--no-session",
-        "--no-extensions",
-        "--no-mcp",
-        "--no-approve",
-        "--offline",
-        "--tools",
-        "read,grep,find,ls",
-        "--provider",
-        &provider,
-        "--model",
-        &model,
-    ]);
+    let mut cmd = command(&path, Path::new(&summary.cwd))?;
+    cmd.args(["--provider", &provider, "--model", &model]);
     if let Some(effort) = &summary.settings.effort {
         cmd.arg("--thinking").arg(effort);
     }
@@ -87,8 +109,6 @@ pub(super) async fn run(
         cmd.arg("--append-system-prompt")
             .arg(format!("Helmr instructions:\n{text}"));
     }
-    // GUI launches may not inherit the directory of the Node interpreter.
-    cmd.env("PATH", std::env::join_paths(crate::agent_dirs(true))?);
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

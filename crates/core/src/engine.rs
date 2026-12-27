@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 
 mod attachments;
 mod bots;
+mod completions;
 mod machines;
 mod workspace;
 mod worktrees;
@@ -162,6 +163,10 @@ impl Engine {
                     if !self.clients.contains_key(&key) {
                         continue;
                     }
+                    if let Command::Complete { cwd, source } = request.command {
+                        self.complete(self.clients[&key].out.clone(), request.id, cwd, source);
+                        continue;
+                    }
                     if let Command::Git {
                         space,
                         action,
@@ -285,7 +290,7 @@ impl Engine {
                 if self.fake {
                     providers.push(json!({"id":"fake","name":"Fake","available":true,"capabilities":provider::capabilities("fake")}));
                 }
-                Ok(json!({"providers":providers}))
+                Ok(json!({"providers":providers,"completions":true}))
             }
             Command::Operation { op_id } => Ok(self.operations.get(&op_id).map_or(
                 json!({"status":"not_found"}),
@@ -561,6 +566,14 @@ impl Engine {
                     if !attachments.is_empty() && !j.info.capabilities.images {
                         return Ok(Err(unsupported()));
                     }
+                    if j.info.summary.provider == "codex"
+                        && provider::review(&text).is_some()
+                        && (!attachments.is_empty() || options.is_some())
+                    {
+                        return Ok(Err(invalid(
+                            "/review 不支持附件或同时更改模型设置，请先移除附件或应用设置",
+                        )));
+                    }
                     if attachments.len() > helmr_protocol::MAX_ATTACHMENTS
                         || attachments.iter().any(|p| {
                             let path = std::path::Path::new(p);
@@ -729,6 +742,12 @@ impl Engine {
         let j = self.sessions.get_mut(key).unwrap();
         let mut next = None;
         match output {
+            Output::Commands(commands) => {
+                if let Some(runtime) = self.runtimes.get_mut(key) {
+                    runtime.available = commands;
+                }
+                return Ok(());
+            }
             Output::Ready(reference) => {
                 j.thread = Some(reference);
                 j.info.capabilities.resume = true;

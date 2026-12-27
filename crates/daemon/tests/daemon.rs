@@ -354,8 +354,13 @@ echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","ite
 echo '{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"t","itemId":"m","delta":"# He"}}'
 echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"m","text":"# Hello"}}}'
 echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
+expect '"review/start"'
+case "$line" in *'"type":"uncommittedChanges"'*) ;; *) exit 1 ;; esac
+echo '{"id":4,"result":{"turn":{"id":"r"}}}'
+echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"r","item":{"type":"exitedReviewMode","id":"review","review":"No findings"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"r","status":"completed"}}}'
 expect '"turn/start"'
-echo '{"id":4,"result":{"turn":{"id":"t2"}}}'
+echo '{"id":5,"result":{"turn":{"id":"t2"}}}'
 expect '"turn/interrupt"'
 echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t2","status":"interrupted"}}}'
 read -r line
@@ -449,6 +454,15 @@ read -r line
         .collect::<Vec<_>>();
     assert_eq!(assistants.len(), 1);
     assert_eq!(assistants[0]["text"], "# Hello");
+    c.send(&s, "review", "/review ");
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    assert!(
+        c.snapshot(&s)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "assistant" && i["text"] == "No findings")
+    );
     let turn = c.send(&s, "second", "stop");
     c.call(
         "run.interrupt",
@@ -641,11 +655,17 @@ model="other"
     fs::write(&config, raw).unwrap();
     let exe = daemon.home.join("grok");
     fs::write(&exe,r#"#!/bin/sh
+if [ "$*" = "inspect --json" ]; then
+ echo '{"skills":[{"name":"audit","userInvocable":true},{"name":"hidden","userInvocable":false}]}'
+ exit 0
+fi
 [ "$*" = 'agent --no-leader --model gateway --reasoning-effort high stdio' ] || exit 1
 while IFS= read -r line; do
  case "$line" in
   *initialize*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}';;
-  *session/new*) echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","configOptions":[{"id":"reasoning_effort","currentValue":"high"}],"models":{"currentModelId":"gateway"}}}';;
+  *session/new*)
+   echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"audit"},{"name":"plan"}]}}}'
+   echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","configOptions":[{"id":"reasoning_effort","currentValue":"high"}],"models":{"currentModelId":"gateway"}}}';;
   *session/prompt*pause*) ;;
   *session/prompt*)
    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"ignore-this"}}}}'
@@ -684,6 +704,17 @@ done
     assert_eq!(c.event("item.append_text")["delta"], "done");
     assert_eq!(c.event("turn.done")["outcome"], "completed");
     assert!(!c.snapshot(&s).to_string().contains("ignore-this"));
+    let menu = c.call(
+        "workspace.complete",
+        json!({"cwd":daemon.home,"source":{"kind":"agent","provider":"grok","session":s}}),
+    );
+    assert_eq!(
+        menu["commands"],
+        json!([
+            {"invocation":"/plan","description":"","skill":false},
+            {"invocation":"/audit","description":"","skill":true}
+        ])
+    );
     let turn = c.send(&s, "second", "pause");
     c.call(
         "run.interrupt",

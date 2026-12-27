@@ -44,6 +44,26 @@ impl AppServer {
     }
 }
 
+pub(super) async fn skills(
+    path: PathBuf,
+    cwd: &std::path::Path,
+    profile: Option<&str>,
+) -> Result<Value> {
+    let mut server = AppServer::start(path, cwd, profile).await?;
+    let mut result = server
+        .request(2, "skills/list", json!({"cwds":[cwd]}))
+        .await?;
+    result
+        .pointer_mut("/data/0/skills")
+        .map(Value::take)
+        .context("missing Codex skills")
+}
+
+pub(crate) fn review(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("/review")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
 fn codex_options(params: &mut Value, options: &helmr_protocol::RunSettings, thread: bool) {
     let mode = options.permission_mode.as_deref().unwrap_or("read-only");
     params["approvalPolicy"] = json!(if mode == "danger-full-access" {
@@ -177,6 +197,20 @@ pub(super) async fn run(
                         }
                         starting = true;
                         number += 1;
+                        if let Some(instructions) = review(&text) {
+                            let target = if instructions.is_empty() {
+                                json!({"type":"uncommittedChanges"})
+                            } else {
+                                json!({"type":"custom","instructions":instructions})
+                            };
+                            write(
+                                &mut stdin,
+                                json!({"id":number,"method":"review/start",
+                                "params":{"threadId":thread,"target":target}}),
+                            )
+                            .await?;
+                            continue;
+                        }
                         let mut input = Vec::new();
                         for path in paths {
                             if helmr_protocol::image_path(&path) {

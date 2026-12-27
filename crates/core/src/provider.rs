@@ -1,4 +1,5 @@
 mod codex;
+pub(crate) use codex::review;
 mod driver;
 pub(crate) use driver::{DRIVERS, capabilities, driver};
 mod grok;
@@ -26,6 +27,7 @@ pub enum Input {
 }
 
 pub enum Output {
+    Commands(Vec<helmr_protocol::AgentCommand>),
     Ready(String),
     Delta(String, Kind, String),
     Item(String, Kind, State, String, Value),
@@ -35,6 +37,7 @@ pub enum Output {
 }
 
 pub struct Runtime {
+    pub available: Vec<helmr_protocol::AgentCommand>,
     pub generation: String,
     pub commands: mpsc::Sender<Input>,
     task: tokio::task::JoinHandle<()>,
@@ -95,6 +98,7 @@ pub fn spawn(
         }
     });
     Runtime {
+        available: Vec::new(),
         generation,
         commands,
         task,

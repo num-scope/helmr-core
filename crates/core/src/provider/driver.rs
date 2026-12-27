@@ -1,8 +1,8 @@
 //! Registration is the single allowlist for discovery, model catalogs,
 //! capability negotiation, launch and per-turn binding constraints.
 use super::{Input, Sink, codex, grok, pi};
-use helmr_protocol::{Capabilities, ModelOption, Summary, TurnOptions};
-use std::path::PathBuf;
+use helmr_protocol::{AgentCommand, Capabilities, ModelOption, Summary, TurnOptions};
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -73,7 +73,69 @@ pub(crate) fn capabilities(id: &str) -> Capabilities {
     Capabilities::default()
 }
 
+pub(super) fn command(
+    entry: &serde_json::Value,
+    prefix: char,
+    skill: bool,
+) -> Option<AgentCommand> {
+    let name = entry["name"].as_str()?;
+    if name.is_empty()
+        || name.len() > 256
+        || name.contains(char::is_whitespace)
+        || name.contains(char::is_control)
+        || entry["enabled"] == false
+        || entry["userInvocable"] == false
+    {
+        return None;
+    }
+    let description = super::limited(entry["description"].as_str().unwrap_or_default(), 512);
+    Some(AgentCommand {
+        invocation: format!("{prefix}{name}"),
+        description: description.split_whitespace().collect::<Vec<_>>().join(" "),
+        skill,
+    })
+}
+
 impl Driver {
+    pub(crate) async fn commands(
+        &self,
+        path: PathBuf,
+        cwd: &Path,
+        profile: Option<&str>,
+    ) -> anyhow::Result<Vec<AgentCommand>> {
+        let data = match self.transport {
+            Transport::Codex => codex::skills(path, cwd, profile).await?,
+            Transport::Pi => pi::commands(&path, cwd).await?,
+            Transport::AcpGrok => grok::skills(path, cwd).await?,
+        };
+        let mut commands = Vec::new();
+        if self.transport == Transport::Codex {
+            commands.push(AgentCommand {
+                invocation: "/review".into(),
+                description: "审查未提交的改动，或在命令后指定审查要求".into(),
+                skill: false,
+            });
+        }
+        let mut seen = std::collections::HashSet::new();
+        for entry in data
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("invalid command list"))?
+        {
+            let item = match self.transport {
+                Transport::Codex => command(entry, '$', true),
+                Transport::Pi => command(entry, '/', entry["source"] == "skill"),
+                Transport::AcpGrok => command(entry, '/', true),
+            };
+            if let Some(item) = item
+                && seen.insert(item.invocation.clone())
+            {
+                commands.push(item);
+            }
+        }
+        commands.sort_by(|a, b| (a.skill, &a.invocation).cmp(&(b.skill, &b.invocation)));
+        Ok(commands)
+    }
+
     pub fn protocol(&self) -> &'static str {
         match self.transport {
             Transport::Codex => "codex-app-server",

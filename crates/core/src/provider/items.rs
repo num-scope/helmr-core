@@ -84,6 +84,11 @@ pub(super) async fn map_item(sink: &Sink, method: &str, p: &Value, turn: &str) -
     };
     let ty = item["type"].as_str().unwrap_or_default();
     let (kind, text, meta) = match ty {
+        "exitedReviewMode" if done => (
+            Kind::Assistant,
+            limited(item["review"].as_str().unwrap_or_default(), MAX_TEXT),
+            json!({}),
+        ),
         "agentMessage" => (
             Kind::Assistant,
             item["text"].as_str().unwrap_or("").into(),

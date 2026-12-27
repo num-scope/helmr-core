@@ -7,21 +7,60 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 use tokio::{process::Command, sync::mpsc, time::timeout};
 
-async fn read(server: &mut AppServer) -> Result<Value> {
+pub(super) async fn skills(path: PathBuf, cwd: &std::path::Path) -> Result<Value> {
+    let mut server = AppServer::launch(
+        Command::new(path)
+            .current_dir(cwd)
+            .args(["inspect", "--json"]),
+    )?;
+    let mut output = Vec::new();
+    use tokio::io::AsyncReadExt;
+    (&mut server.stdout)
+        .take(helmr_protocol::MAX_FRAME as u64)
+        .read_to_end(&mut output)
+        .await?;
+    let mut result: Value = serde_json::from_slice(&output)?;
+    result
+        .get_mut("skills")
+        .map(Value::take)
+        .context("missing Grok skills")
+}
+
+async fn read(server: &mut AppServer, sink: &Sink) -> Result<Value> {
     let line = bounded_frame(&mut server.stdout, &mut server.buf, 28 * 1024 * 1024)
         .await
         .context("Grok 连接已断开")?;
-    serde_json::from_slice(&line).context("Grok 返回了无效的 ACP 消息")
+    let msg: Value = serde_json::from_slice(&line).context("Grok 返回了无效的 ACP 消息")?;
+    // The first list can arrive before the session/new response, and before any turn.
+    let update = &msg["params"]["update"];
+    if msg["method"] == "session/update"
+        && update["sessionUpdate"] == "available_commands_update"
+        && let Some(list) = update["availableCommands"].as_array()
+    {
+        let commands = list
+            .iter()
+            .filter_map(|entry| super::driver::command(entry, '/', false))
+            .take(1024)
+            .collect();
+        sink.emit(Output::Commands(commands)).await?;
+    }
+    Ok(msg)
 }
 
-async fn request(server: &mut AppServer, n: u64, method: &str, params: Value) -> Result<Value> {
+async fn request(
+    server: &mut AppServer,
+    sink: &Sink,
+    n: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
     write(
         &mut server.stdin,
         json!({"jsonrpc":"2.0","id":n,"method":method,"params":params}),
     )
     .await?;
     loop {
-        let mut msg = read(server).await?;
+        let mut msg = read(server, sink).await?;
         if msg.get("method").is_some() {
             if msg.get("id").is_some() {
                 unsupported(server, &msg).await?;
@@ -213,7 +252,7 @@ pub(super) async fn run(
     cmd.arg("stdio");
     let mut server = AppServer::launch(&mut cmd)?;
     let session=timeout(Duration::from_secs(30),async{
-        let hello=request(&mut server,1,"initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"helmr","version":env!("CARGO_PKG_VERSION")}})).await?;
+        let hello=request(&mut server,sink,1,"initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"helmr","version":env!("CARGO_PKG_VERSION")}})).await?;
         ensure!(hello["protocolVersion"]==1,"Grok ACP 版本不兼容");
         let mut params=json!({"cwd":summary.cwd,"mcpServers":[],"_meta":{"yoloMode":approve,"autoMode":auto}});
         let method=if let Some(s)=&resume{
@@ -223,7 +262,7 @@ pub(super) async fn run(
             if let Some(rules)=instructions{params["_meta"]["rules"]=json!(rules);}
             "session/new"
         };
-        let state=request(&mut server,2,method,params).await?;
+        let state=request(&mut server,sink,2,method,params).await?;
         let selected=state["models"]["currentModelId"].as_str().or_else(||{
             state["configOptions"].as_array()?.iter().find(|o|o["id"]=="model")?["currentValue"].as_str()
         });
@@ -250,7 +289,7 @@ pub(super) async fn run(
                             let Some(value)=value else {continue};
                             n+=1;
                             let params=json!({"sessionId":session,"configId":name,"value":{"value":value}});
-                            let result=timeout(Duration::from_secs(30),request(&mut server,n,"session/set_config_option",params)).await.context("Grok 应用配置超时")??;
+                            let result=timeout(Duration::from_secs(30),request(&mut server,sink,n,"session/set_config_option",params)).await.context("Grok 应用配置超时")??;
                             ensure!(result["configOptions"].as_array().is_some_and(|list|list.iter().any(|v|v["id"]==name && v["currentValue"]==*value)),"Grok 未确认所选模型或思考强度，未发送消息");
                         }
                         key=target;
@@ -279,7 +318,7 @@ pub(super) async fn run(
                 }
                 continue;
             }
-            msg=read(&mut server)=>msg?,
+            msg=read(&mut server,sink)=>msg?,
         };
         if let Some(method) = msg["method"].as_str() {
             let params = &msg["params"];

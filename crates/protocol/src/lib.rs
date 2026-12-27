@@ -109,6 +109,33 @@ pub struct Request {
     pub command: Command,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompletionSource {
+    Files {
+        query: String,
+    },
+    Agent {
+        provider: String,
+        profile: Option<String>,
+        session: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentCommand {
+    pub invocation: String,
+    pub description: String,
+    pub skill: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Completions {
+    Files { paths: Vec<String>, truncated: bool },
+    Commands(Vec<AgentCommand>),
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", deny_unknown_fields)]
 pub enum Command {
@@ -124,6 +151,11 @@ pub enum Command {
     Stop {},
     #[serde(rename = "provider.list")]
     Providers {},
+    #[serde(rename = "workspace.complete")]
+    Complete {
+        cwd: String,
+        source: CompletionSource,
+    },
     #[serde(rename = "provider.models")]
     Models {
         provider: String,
