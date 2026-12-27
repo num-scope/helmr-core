@@ -1,0 +1,847 @@
+use crate::{
+    id,
+    ipc::{failure, response},
+    journal::{Journal, Operation},
+    now,
+    provider::{self, Input, Output, Runtime},
+};
+use anyhow::Result;
+use helmr_protocol::{
+    Command, Error, Event, Kind, MAX_FRAME, MAX_QUEUED, MAX_TEXT, Request, Session, State, Status,
+    Summary,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
+use tokio::sync::mpsc;
+
+mod attachments;
+mod bots;
+mod machines;
+mod workspace;
+mod worktrees;
+pub enum EngineMsg {
+    Schedule,
+    GitDone(
+        String,
+        Value,
+        bool,
+        String,
+        Result<helmr_protocol::git::Loaded, Error>,
+    ),
+    Connect(String, mpsc::Sender<Vec<u8>>, bool),
+    Activity(String, String, Option<helmr_protocol::workspace::Activity>),
+    Request(String, Request),
+    Disconnect(String),
+    Provider(String, String, Output),
+    Shutdown,
+}
+
+struct Client {
+    out: mpsc::Sender<Vec<u8>>,
+    watch: bool,
+    workspace_watch: bool,
+    machine_watch: bool,
+    relay: bool,
+    upload: Option<attachments::Upload>,
+    subscriptions: HashSet<String>,
+}
+
+pub struct Engine {
+    links: HashMap<String, Vec<(String, helmr_protocol::workspace::Activity)>>,
+    registry: helmr_protocol::workspace::Registry,
+    dir: PathBuf,
+    sessions: HashMap<String, Journal>,
+    operations: HashMap<String, Operation>,
+    clients: HashMap<String, Client>,
+    runtimes: HashMap<String, Runtime>,
+    tx: mpsc::Sender<EngineMsg>,
+    bots: Vec<helmr_protocol::Bot>,
+    bots_enabled: bool,
+    timer: Option<tokio::task::JoinHandle<()>>,
+    git_jobs: usize,
+    removing: Option<PathBuf>,
+    fake: bool,
+}
+
+type Reply = Result<Value, Error>;
+
+fn invalid(message: &str) -> Error {
+    failure("invalid_params", message)
+}
+fn unsupported() -> Error {
+    failure("unsupported_capability", "operation not supported")
+}
+fn event_bytes(event: &Event) -> Vec<u8> {
+    let mut line = serde_json::to_vec(event).unwrap();
+    line.push(b'\n');
+    line
+}
+
+impl Engine {
+    pub fn load(dir: PathBuf, tx: mpsc::Sender<EngineMsg>, fake: bool) -> Result<Self> {
+        let mut operations = HashMap::new();
+        let (bots, bots_enabled) = bots::load(&dir)?;
+        let mut sessions = Journal::load(&dir, &mut operations)?;
+        for j in sessions.values_mut() {
+            j.info.capabilities = provider::capabilities(&j.info.summary.provider);
+            if !matches!(j.info.summary.status, Status::Closed | Status::Failed) {
+                j.finish(
+                    "failed",
+                    Status::Failed,
+                    Some("Daemon restarted; previous provider disconnected".into()),
+                );
+                j.commit(None)?;
+            }
+        }
+        Ok(Self {
+            bots,
+            bots_enabled,
+            registry: workspace::load(&dir)?,
+            timer: None,
+            git_jobs: 0,
+            removing: None,
+            dir,
+            tx,
+            fake,
+            operations,
+            sessions,
+            clients: HashMap::new(),
+            links: HashMap::new(),
+            runtimes: HashMap::new(),
+        })
+    }
+
+    pub fn run(mut self, mut rx: mpsc::Receiver<EngineMsg>) -> Result<()> {
+        self.arm_schedule();
+        while let Some(msg) = rx.blocking_recv() {
+            match msg {
+                EngineMsg::Schedule => self.due_bots()?,
+                EngineMsg::GitDone(key, id, removed, source, result) => {
+                    self.git_jobs -= 1;
+                    if removed {
+                        self.removing = None;
+                    }
+                    let reply = result.and_then(|loaded| {
+                        self.record_worktrees(&source, &loaded)?;
+                        Ok(json!(loaded))
+                    });
+                    self.reply_git(&key, id, reply);
+                }
+                EngineMsg::Activity(host, id, counts) => self.remote_activity(host, id, counts),
+                EngineMsg::Connect(key, out, relay) => {
+                    if relay {
+                        let data = event_bytes(&Event {
+                            event: "core.activity".into(),
+                            data: json!(self.activity()),
+                        });
+                        if out.try_send(data).is_err() {
+                            continue;
+                        }
+                    }
+                    self.clients.insert(
+                        key,
+                        Client {
+                            out,
+                            watch: false,
+                            workspace_watch: false,
+                            machine_watch: false,
+                            relay,
+                            upload: None,
+                            subscriptions: HashSet::new(),
+                        },
+                    );
+                }
+                EngineMsg::Disconnect(key) => {
+                    self.clients.remove(&key);
+                }
+                EngineMsg::Request(key, request) => {
+                    if !self.clients.contains_key(&key) {
+                        continue;
+                    }
+                    if let Command::Git {
+                        space,
+                        action,
+                        with_branches,
+                        ..
+                    } = request.command
+                    {
+                        self.git(key, request.id, space, action, with_branches);
+                        continue;
+                    }
+                    let stop = matches!(request.command, Command::Stop {});
+                    let mut after = vec![];
+                    let result = self.request(&key, request.command, &mut after)?;
+                    if let Some(client) = self.clients.get(&key) {
+                        let out = &client.out;
+                        if out.try_send(response(request.id, result)).is_err()
+                            || after.iter().any(|e| out.try_send(event_bytes(e)).is_err())
+                        {
+                            self.clients.remove(&key);
+                        }
+                    }
+                    if stop {
+                        break;
+                    }
+                }
+                EngineMsg::Provider(session, generation, output) => {
+                    if self
+                        .runtimes
+                        .get(&session)
+                        .is_some_and(|r| r.generation == generation)
+                    {
+                        self.output(&session, output)?;
+                    }
+                }
+                EngineMsg::Shutdown => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, key: &str, op: Option<Operation>) -> Result<()> {
+        let j = self.sessions.get_mut(key).unwrap();
+        let events = j.commit(op)?;
+        let notify = events.iter().any(|event| event.event == "session.status");
+        let changed = event_bytes(&Event {
+            event: "session.changed".into(),
+            data: json!({"summary":j.info.summary}),
+        });
+        self.clients.retain(|_, client| {
+            if client.subscriptions.contains(key)
+                && events
+                    .iter()
+                    .any(|e| client.out.try_send(event_bytes(e)).is_err())
+            {
+                return false;
+            }
+            !notify || !client.watch || client.out.try_send(changed.clone()).is_ok()
+        });
+        if notify {
+            self.broadcast_activity(true);
+        }
+        Ok(())
+    }
+
+    fn request(&mut self, client_id: &str, cmd: Command, after: &mut Vec<Event>) -> Result<Reply> {
+        let client = self.clients.get_mut(client_id).unwrap();
+        let reply = match cmd {
+            Command::Hello { .. } => Err(invalid("already connected")),
+            Command::AttachmentPut {
+                name,
+                offset,
+                data,
+                last,
+            } => attachments::receive(
+                &mut client.upload,
+                &self.dir.with_file_name("uploads"),
+                name,
+                offset,
+                data,
+                last,
+            ),
+            Command::WorkspaceGet { watch } => {
+                client.workspace_watch |= watch;
+                Ok(json!(self.registry))
+            }
+            Command::WorkspaceSave {
+                revision,
+                workspace,
+                hosts,
+            } => self.save_workspace(client_id, revision, *workspace, hosts),
+            Command::Machines { watch } => {
+                client.machine_watch |= watch;
+                Ok(self.machines())
+            }
+            Command::MachineOpen { .. } => {
+                Err(invalid("machine.open requires a dedicated connection"))
+            }
+            Command::Bots {} => Ok(json!({"bots":self.bots,"enabled":self.bots_enabled})),
+            Command::BotEnable { enabled } => self.enable_bots(enabled),
+            Command::BotSave { bot } => self.change_bot(Some(*bot), None),
+            Command::BotDelete { id, revision } => self.change_bot(None, Some((id, revision))),
+            Command::Status {} => Ok(
+                json!({"pid":std::process::id(),"sessions":self.sessions.len(),"running":self.runtimes.len()}),
+            ),
+            Command::Stop {} => Ok(json!({"stopping":true})),
+            Command::Models { provider, cwd }
+                if crate::executable(&provider, self.fake).is_some() =>
+            {
+                crate::models::list(&provider, cwd.as_deref())
+                    .map(|models| json!({"models":models}))
+                    .map_err(|e| failure("models_unavailable", e))
+            }
+            Command::Models { .. } => Err(unsupported()),
+            Command::Providers {} => {
+                let mut providers = Vec::new();
+                for d in provider::DRIVERS {
+                    if crate::executable(d.id, self.fake).is_some() {
+                        providers.push(json!({"id":d.id,"name":d.name,"protocol":d.protocol(),"model_list":true,"configured_models":true,"available":true,"capabilities":d.capabilities()}));
+                    }
+                }
+                if self.fake {
+                    providers.push(json!({"id":"fake","name":"Fake","available":true,"capabilities":provider::capabilities("fake")}));
+                }
+                Ok(json!({"providers":providers}))
+            }
+            Command::Operation { op_id } => Ok(self.operations.get(&op_id).map_or(
+                json!({"status":"not_found"}),
+                |op| json!({"status":"accepted","result":op.result}),
+            )),
+            Command::List {
+                watch,
+                cursor,
+                limit,
+                status,
+                cwd,
+            } => {
+                client.watch |= watch;
+                let mut entries: Vec<_> = self
+                    .sessions
+                    .values()
+                    .map(|j| &j.info.summary)
+                    .filter(|s| {
+                        status.is_none_or(|f| s.status == f)
+                            && cwd.as_ref().is_none_or(|f| *f == s.cwd)
+                    })
+                    .collect();
+                entries.sort_by_key(|s| {
+                    (s.pending_count == 0, std::cmp::Reverse(s.updated_at), &s.id)
+                });
+                let start = cursor
+                    .and_then(|c| entries.iter().position(|s| s.id == c))
+                    .map_or(0, |i| i + 1);
+                let end = (start + limit.unwrap_or(40).clamp(1, 100)).min(entries.len());
+                Ok(
+                    json!({"sessions":&entries[start..end],"cursor":(end<entries.len()).then(||&entries[end-1].id)}),
+                )
+            }
+            Command::Unsubscribe { session } => {
+                client.subscriptions.remove(&session);
+                Ok(json!({}))
+            }
+            Command::Subscribe { session, from_seq } => {
+                if let Some(j) = self.sessions.get(&session) {
+                    let mode = if let Some(events) = j.replay(from_seq) {
+                        *after = events;
+                        "delta"
+                    } else {
+                        let snapshot = Event {
+                            event: "session.snapshot".into(),
+                            data: json!(j.snapshot()),
+                        };
+                        if event_bytes(&snapshot).len() > MAX_FRAME {
+                            return Ok(Err(failure(
+                                "snapshot_too_large",
+                                "snapshot exceeds frame limit",
+                            )));
+                        }
+                        after.push(snapshot);
+                        "snapshot"
+                    };
+                    client.subscriptions.insert(session);
+                    Ok(json!({"mode":mode,"through_seq":j.info.summary.seq}))
+                } else {
+                    Err(failure("not_found", "unknown session"))
+                }
+            }
+            Command::History {
+                session,
+                before,
+                limit,
+            } => {
+                if let Some(j) = self.sessions.get(&session) {
+                    let page = j.history(before, limit)?;
+                    Ok(json!({"items":page.items,"before":page.before}))
+                } else {
+                    Err(failure("not_found", "unknown session"))
+                }
+            }
+            cmd => return self.write(cmd),
+        };
+        Ok(reply)
+    }
+
+    fn write(&mut self, cmd: Command) -> Result<Reply> {
+        let payload = json!(cmd);
+        let params = &payload["params"];
+        let op_id = params["op_id"].as_str().unwrap_or("");
+        if op_id.is_empty() || op_id.len() > 128 {
+            return Ok(Err(invalid("invalid op_id")));
+        }
+        let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&payload)?));
+        if let Some(op) = self.operations.get(op_id) {
+            return Ok(if fingerprint == op.fingerprint {
+                Ok(op.result.clone())
+            } else {
+                Err(failure(
+                    "op_conflict",
+                    "op_id already used for another operation",
+                ))
+            });
+        }
+        let key = params["session"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(id);
+        let mut start = false;
+        let mut executable = None;
+        let mut input = None;
+        let result = if let Command::Create {
+            provider,
+            cwd,
+            mut model,
+            mut model_source,
+            settings,
+            bot,
+            mut instructions,
+            ..
+        } = cmd
+        {
+            executable = crate::executable(&provider, self.fake);
+            if executable.is_none() && !(provider == "fake" && self.fake) {
+                return Ok(Err(failure(
+                    "provider_unavailable",
+                    "此智能体未安装或不可执行，请重新选择",
+                )));
+            }
+            let mut bot_id = None;
+            let mut bot_name = None;
+            let mut bot_home = false;
+            if let Some(link) = bot {
+                let Some(b) = self
+                    .bots
+                    .iter()
+                    .find(|b| b.id == link.id && b.revision == link.revision)
+                else {
+                    return Ok(Err(invalid("Bot 已变更，请重新选择")));
+                };
+                if !self.bots_enabled
+                    || b.paused
+                    || b.provider != provider
+                    || (!b.folder.is_empty() && cwd != b.folder)
+                    || model.is_some()
+                    || model_source.is_some()
+                    || instructions.is_some()
+                {
+                    return Ok(Err(invalid("Bot 已暂停或启动参数不匹配")));
+                }
+                if link.home
+                    && self.sessions.values().any(|j| {
+                        let s = &j.info.summary;
+                        s.bot_home && s.bot_id.as_ref() == Some(&b.id) && s.status != Status::Closed
+                    })
+                {
+                    return Ok(Err(invalid("Bot 已有主对话，请从侧栏打开")));
+                }
+                bot_id = Some(b.id.clone());
+                bot_name = Some(b.name.clone());
+                bot_home = link.home;
+                model = (!b.model.is_empty()).then(|| b.model.clone());
+                model_source = b.model_source.clone();
+                let mut text = b.instructions.clone();
+                if !b.memory.is_empty() {
+                    text.push_str("\n\nBot memory:\n");
+                    text.push_str(&b.memory);
+                }
+                instructions = (!text.is_empty()).then_some(text);
+            }
+            let mut settings = settings.unwrap_or_default();
+            let capabilities = provider::capabilities(&provider);
+            if (model.is_some() || model_source.is_some() || settings != Default::default())
+                && !capabilities.model_pick
+                || instructions.is_some() && !capabilities.instructions
+            {
+                return Ok(Err(unsupported()));
+            }
+            if capabilities.model_pick {
+                let picked = match crate::models::resolve(
+                    &provider,
+                    Some(&cwd),
+                    model.as_deref(),
+                    model_source.as_ref(),
+                ) {
+                    Ok(picked) => picked,
+                    Err(message) => return Ok(Err(failure("model_not_configured", message))),
+                };
+                if let Err(e) = crate::models::resolve_settings(&provider, &picked, &mut settings) {
+                    return Ok(Err(invalid(e)));
+                }
+                model = Some(picked.id);
+                model_source = Some(picked.source);
+            }
+            if instructions
+                .as_ref()
+                .is_some_and(|s| s.trim().is_empty() || s.len() > 16 * 1024 || s.contains('\0'))
+            {
+                return Ok(Err(invalid("invalid instructions")));
+            }
+            let path = PathBuf::from(&cwd);
+            if !path.is_absolute() || !path.is_dir() || cwd.len() > 4096 {
+                return Ok(Err(invalid("cwd must be an existing absolute directory")));
+            }
+            if self.is_removing(&cwd) {
+                return Ok(Err(invalid("此工作树正在执行 Git 操作")));
+            }
+            let created_at = now();
+            let summary = Summary {
+                id: key.clone(),
+                bot_id,
+                bot_name,
+                bot_home,
+                provider,
+                cwd,
+                model,
+                model_source,
+                settings,
+                title: None,
+                status: Status::Idle,
+                seq: 0,
+                active_turn_id: None,
+                pending_count: 0,
+                last_completed_seq: None,
+                updated_at: created_at,
+            };
+            let mut j = Journal::new(
+                &self.dir,
+                Session {
+                    summary,
+                    created_at,
+                    capabilities,
+                },
+            );
+            j.instructions = instructions;
+            j.status(Status::Idle);
+            let result = json!(j.info);
+            self.sessions.insert(key.clone(), j);
+            start = true;
+            result
+        } else {
+            if matches!(&cmd, Command::Send { .. } | Command::Resume { .. })
+                && self
+                    .sessions
+                    .get(&key)
+                    .is_some_and(|j| self.is_removing(&j.info.summary.cwd))
+            {
+                return Ok(Err(invalid("此工作树正在执行 Git 操作")));
+            }
+            let Some(j) = self.sessions.get_mut(&key) else {
+                return Ok(Err(failure("not_found", "unknown session")));
+            };
+            let status = j.info.summary.status;
+            if status == Status::Closed {
+                return Ok(Err(failure("closed", "session closed")));
+            }
+            if let Some(turn) = params["turn_id"].as_str()
+                && Some(turn) != j.info.summary.active_turn_id.as_deref()
+            {
+                return Ok(Err(failure("stale_turn", "turn is no longer active")));
+            }
+            match cmd {
+                Command::Send {
+                    turn: mut options,
+                    mode,
+                    text,
+                    attachments,
+                    turn_id,
+                    ..
+                } => {
+                    if let Some(id) = &j.info.summary.bot_id
+                        && (!self.bots_enabled
+                            || !self.bots.iter().any(|b| b.id == *id && !b.paused))
+                    {
+                        return Ok(Err(invalid("此主机已停用 Bots 或当前 Bot 已暂停")));
+                    }
+                    if (text.trim().is_empty() && attachments.is_empty()) || text.len() > MAX_TEXT {
+                        return Ok(Err(invalid("invalid text length")));
+                    }
+                    if !attachments.is_empty() && !j.info.capabilities.images {
+                        return Ok(Err(unsupported()));
+                    }
+                    if attachments.len() > helmr_protocol::MAX_ATTACHMENTS
+                        || attachments.iter().any(|p| {
+                            let path = std::path::Path::new(p);
+                            p.len() > 4096
+                                || p.contains(char::is_control)
+                                || !path.is_absolute()
+                                || !path.is_file()
+                        })
+                    {
+                        return Ok(Err(invalid("附件不存在或数量超出限制")));
+                    }
+                    if options.is_some() && mode != "start" {
+                        return Ok(Err(unsupported()));
+                    }
+                    let item_id = id();
+                    match mode.as_str() {
+                        "start" => {
+                            if status != Status::Idle {
+                                return Ok(Err(failure("not_idle", "session not idle")));
+                            }
+                            if let Some(next) = &mut options {
+                                let s = &mut j.info.summary;
+                                if !j.info.capabilities.turn_options
+                                    || !provider::driver(&s.provider)
+                                        .is_some_and(|d| d.can_update(s, next))
+                                    || (s.bot_id.is_some()
+                                        && (s.model.as_ref() != Some(&next.model)
+                                            || s.model_source.as_ref() != Some(&next.source)))
+                                {
+                                    return Ok(Err(unsupported()));
+                                }
+                                let chosen = crate::models::resolve(
+                                    &s.provider,
+                                    Some(&s.cwd),
+                                    Some(&next.model),
+                                    Some(&next.source),
+                                );
+                                if let Err(e) = chosen.and_then(|picked| {
+                                    crate::models::resolve_settings(
+                                        &s.provider,
+                                        &picked,
+                                        &mut next.settings,
+                                    )
+                                }) {
+                                    return Ok(Err(invalid(e)));
+                                }
+                                s.model = Some(next.model.clone());
+                                s.settings = next.settings.clone();
+                                s.model_source = Some(next.source.clone());
+                            }
+                            let turn = j.start_message(item_id.clone(), text.clone(), &attachments);
+                            input = Some(Input::Start(text, attachments, options));
+                            json!({"item_id":item_id,"turn_id":turn})
+                        }
+                        "queue" if j.info.capabilities.queue => {
+                            if turn_id.is_none()
+                                || j.stopping
+                                || !matches!(status, Status::Working | Status::Blocked)
+                            {
+                                return Ok(Err(failure(
+                                    "stale_turn",
+                                    "该轮已结束或正在停止，消息未排队",
+                                )));
+                            }
+                            if j.queue.len() >= MAX_QUEUED
+                                || text.len() + j.queue.iter().map(|q| q.text.len()).sum::<usize>()
+                                    > MAX_TEXT
+                            {
+                                return Ok(Err(failure(
+                                    "queue_full",
+                                    "排队消息最多 4 条，合计不能超过 64 KiB",
+                                )));
+                            }
+                            j.emit("queue.added", json!({"message":{"id":item_id,"text":text,"attachments":attachments}}));
+                            json!({"item_id":item_id, "turn_id":turn_id, "queued":true})
+                        }
+                        _ => return Ok(Err(unsupported())),
+                    }
+                }
+                Command::CancelQueued { item_id, .. } => {
+                    if !j.cancel_queued(&item_id) {
+                        return Ok(Err(failure("not_queued", "该消息已离开队列")));
+                    }
+                    json!({"item_id":item_id})
+                }
+                Command::Interrupt { .. } => {
+                    j.stopping = true;
+                    j.clear_queue();
+                    input = Some(Input::Interrupt);
+                    json!({})
+                }
+                Command::Approve { ref action_id, .. } | Command::Answer { ref action_id, .. } => {
+                    let Some(item) = j.item(action_id).filter(|i| i.state == State::Pending) else {
+                        return Ok(Err(failure("action_resolved", "request no longer pending")));
+                    };
+                    let answer = match &cmd {
+                        Command::Approve { decision, .. }
+                            if item.kind == Kind::Approval
+                                && matches!(decision.as_str(), "accept" | "decline") =>
+                        {
+                            json!(decision)
+                        }
+                        Command::Answer { answers, .. }
+                            if item.kind == Kind::Question
+                                && valid_answers(&item.meta, answers) =>
+                        {
+                            answers.clone()
+                        }
+                        _ => return Ok(Err(invalid("invalid answer"))),
+                    };
+                    input = Some(Input::Answer(action_id.clone(), answer));
+                    j.patch(action_id, State::Done);
+                    j.status(Status::Working);
+                    json!({})
+                }
+                Command::Close { .. } => {
+                    j.finish("interrupted", Status::Closed, None);
+                    self.runtimes.remove(&key);
+                    json!({})
+                }
+                Command::Resume { .. } => {
+                    let agent = &j.info.summary.provider;
+                    executable = crate::executable(agent, self.fake);
+                    if status != Status::Failed
+                        || j.thread.is_none()
+                        || executable.is_none()
+                        || !provider::capabilities(agent).resume
+                    {
+                        return Ok(Err(unsupported()));
+                    }
+                    j.status(Status::Idle);
+                    start = true;
+                    json!(j.info)
+                }
+                _ => unreachable!(),
+            }
+        };
+        let op = Operation {
+            id: op_id.into(),
+            fingerprint,
+            result: result.clone(),
+        };
+        self.commit(&key, Some(op.clone()))?;
+        self.operations.insert(op.id.clone(), op);
+        if start {
+            let j = &self.sessions[&key];
+            let s = &j.info.summary;
+            let runtime = provider::spawn(
+                self.tx.clone(),
+                s,
+                executable,
+                j.instructions.clone(),
+                j.thread.clone(),
+            );
+            self.runtimes.insert(key.clone(), runtime);
+        }
+        if let Some(input) = input
+            && self.runtimes[&key].commands.try_send(input).is_err()
+        {
+            self.output(&key, Output::Exit("provider unavailable".into()))?;
+        }
+        Ok(Ok(result))
+    }
+
+    fn output(&mut self, key: &str, output: Output) -> Result<()> {
+        let j = self.sessions.get_mut(key).unwrap();
+        let mut next = None;
+        match output {
+            Output::Ready(reference) => {
+                j.thread = Some(reference);
+                j.info.capabilities.resume = true;
+                j.status(j.info.summary.status);
+            }
+            Output::Exit(message) => {
+                j.finish("failed", Status::Failed, Some(message));
+                self.runtimes.remove(key);
+            }
+            _ if j.info.summary.active_turn_id.is_none() => return Ok(()),
+            Output::End(outcome, error) => {
+                let status = if outcome == "failed" {
+                    self.runtimes.remove(key);
+                    Status::Failed
+                } else {
+                    Status::Idle
+                };
+                j.finish(outcome, status, error);
+                if let Some(queued) = j.queue.first().cloned() {
+                    let allowed = j.info.summary.bot_id.as_ref().is_none_or(|id| {
+                        self.bots_enabled && self.bots.iter().any(|b| &b.id == id && !b.paused)
+                    });
+                    if outcome == "completed" && !j.stopping && allowed {
+                        j.emit("queue.removed", json!({"item_id":queued.id}));
+                        j.start_message(queued.id, queued.text.clone(), &queued.attachments);
+                        next = Some(Input::Start(queued.text, queued.attachments, None));
+                    } else {
+                        j.clear_queue();
+                    }
+                }
+            }
+            Output::Resolved(action) => {
+                if !j.item(&action).is_some_and(|i| i.state == State::Pending) {
+                    return Ok(());
+                }
+                j.patch(&action, State::Cancelled);
+                j.status(Status::Working);
+            }
+            Output::Item(item, kind, state, mut text, mut meta) => {
+                if text.is_empty()
+                    && state != State::Streaming
+                    && matches!(
+                        kind,
+                        Kind::Progress | Kind::Plan | Kind::Assistant | Kind::ToolResult
+                    )
+                    && let Some(previous) = j.item(&item)
+                {
+                    text.clone_from(&previous.text);
+                }
+                if text.len() > MAX_TEXT * 4
+                    || (state == State::Pending && j.info.summary.pending_count >= 8)
+                {
+                    return self.output(key, Output::Exit("provider item limit exceeded".into()));
+                }
+                if state == State::Pending {
+                    meta["action_id"] = json!(item);
+                    meta["blocking"] = json!(true);
+                }
+                j.put(item, kind, state, text, meta);
+                if state == State::Pending {
+                    j.status(Status::Blocked);
+                }
+            }
+            Output::Delta(item, kind, mut delta) => {
+                if j.item(&item).is_none() {
+                    j.put(
+                        item.clone(),
+                        kind,
+                        State::Streaming,
+                        String::new(),
+                        Value::Null,
+                    );
+                }
+                let before = j.item(&item).unwrap().text.len();
+                if kind == Kind::ToolResult && before + delta.len() > MAX_TEXT {
+                    if before >= MAX_TEXT {
+                        return Ok(());
+                    }
+                    delta = provider::limited(&delta, MAX_TEXT - before);
+                }
+                if before + delta.len() > MAX_TEXT * 4 {
+                    return self.output(key, Output::Exit("message limit exceeded".into()));
+                }
+                j.emit("item.append_text", json!({"item_id":item,"delta":delta}));
+            }
+        }
+        // The receipt, dequeue and next turn are durable before another provider call.
+        self.commit(key, None)?;
+        if let Some(input) = next
+            && self
+                .runtimes
+                .get(key)
+                .is_none_or(|rt| rt.commands.try_send(input).is_err())
+        {
+            self.output(key, Output::Exit("provider unavailable".into()))?;
+        }
+        Ok(())
+    }
+}
+
+fn valid_answers(meta: &Value, answers: &Value) -> bool {
+    let (Some(questions), Some(fields)) = (meta["questions"].as_array(), answers.as_object())
+    else {
+        return false;
+    };
+    !questions.is_empty()
+        && questions.len() == fields.len()
+        && answers.to_string().len() <= MAX_TEXT
+        && questions.iter().all(|q| {
+            q["id"]
+                .as_str()
+                .and_then(|k| fields.get(k))
+                .and_then(|f| f["answers"].as_array())
+                .is_some_and(|values| !values.is_empty() && values.iter().all(Value::is_string))
+        })
+}

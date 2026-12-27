@@ -1,0 +1,20 @@
+[package]
+name = "helmr-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "helmr-core"
+path = "src/main.rs"
+
+[dependencies]
+helmr-core = { path = "../core" }
+helmr-protocol = { path = "../protocol" }
+anyhow = "1"
+libc = "0.2"
+serde_json.workspace = true
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "io-std", "sync", "process", "time", "signal"] }
+uuid = { version = "1", features = ["v4"] }

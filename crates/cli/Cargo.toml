@@ -1,0 +1,17 @@
+[package]
+name = "helmr-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "helmrctl"
+path = "src/main.rs"
+
+[dependencies]
+helmr-client = { path = "../client" }
+helmr-protocol = { path = "../protocol" }
+anyhow = "1"
+serde_json.workspace = true
+uuid = { version = "1", features = ["v4"] }

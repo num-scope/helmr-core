@@ -1,0 +1,332 @@
+//! Grok Build's stdio ACP transport. The CLI owns auth, tools and session history.
+use super::{AppServer, Input, Output, Sink, attachments, limited, write};
+use crate::{id, ipc::bounded_frame};
+use anyhow::{Context, Result, bail, ensure};
+use helmr_protocol::{Kind, MAX_TEXT, State, Summary};
+use serde_json::{Value, json};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
+use tokio::{process::Command, sync::mpsc, time::timeout};
+
+async fn read(server: &mut AppServer) -> Result<Value> {
+    let line = bounded_frame(&mut server.stdout, &mut server.buf, 28 * 1024 * 1024)
+        .await
+        .context("Grok 连接已断开")?;
+    serde_json::from_slice(&line).context("Grok 返回了无效的 ACP 消息")
+}
+
+async fn request(server: &mut AppServer, n: u64, method: &str, params: Value) -> Result<Value> {
+    write(
+        &mut server.stdin,
+        json!({"jsonrpc":"2.0","id":n,"method":method,"params":params}),
+    )
+    .await?;
+    loop {
+        let mut msg = read(server).await?;
+        if msg.get("method").is_some() {
+            if msg.get("id").is_some() {
+                unsupported(server, &msg).await?;
+            }
+            continue;
+        }
+        ensure!(
+            msg["id"] == n && msg.get("error").is_none(),
+            "Grok 无法完成 {method}，请检查本机登录状态及模型配置"
+        );
+        return Ok(msg["result"].take());
+    }
+}
+
+async fn unsupported(server: &mut AppServer, msg: &Value) -> Result<()> {
+    write(&mut server.stdin,json!({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32601,"message":"Unsupported ACP request"}})).await
+}
+
+struct Permission {
+    request: Value,
+    allow: String,
+    reject: Option<String>,
+}
+
+impl Permission {
+    fn parse(msg: &Value) -> Option<Self> {
+        let p = &msg["params"];
+        let options = p["options"].as_array()?;
+        let option = |kind: &str| {
+            options.iter().find(|v| v["kind"] == kind)?["optionId"]
+                .as_str()
+                .map(String::from)
+        };
+        if p["toolCall"].to_string().len() > MAX_TEXT {
+            return None;
+        }
+        Some(Self {
+            request: msg["id"].clone(),
+            allow: option("allow_once")?,
+            reject: option("reject_once"),
+        })
+    }
+
+    async fn answer(self, server: &mut AppServer, allow: bool) -> Result<()> {
+        let choice = if allow { Some(self.allow) } else { self.reject };
+        let outcome = match choice {
+            Some(option) => json!({"outcome":"selected","optionId":option}),
+            None => json!({"outcome":"cancelled"}),
+        };
+        write(
+            &mut server.stdin,
+            json!({"jsonrpc":"2.0","id":self.request,"result":{"outcome":outcome}}),
+        )
+        .await
+    }
+}
+
+#[derive(Default)]
+struct Turn {
+    message: Option<String>,
+    plan: Option<String>,
+    calls: HashMap<String, (String, String)>,
+    permissions: HashMap<String, Permission>,
+    stopping: bool,
+}
+
+impl Turn {
+    async fn finish_text(&mut self, sink: &Sink, phase: &str) -> Result<()> {
+        if let Some(key) = self.message.take() {
+            sink.emit(Output::Item(
+                key,
+                Kind::Assistant,
+                State::Done,
+                String::new(),
+                json!({"phase":phase}),
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+    async fn update(&mut self, sink: &Sink, u: &Value) -> Result<()> {
+        match u["sessionUpdate"].as_str().unwrap_or("") {
+            "agent_message_chunk" if u["content"]["type"] == "text" => {
+                if let Some(delta) = u["content"]["text"].as_str().filter(|s| !s.is_empty()) {
+                    sink.emit(Output::Delta(
+                        self.message.get_or_insert_with(id).clone(),
+                        Kind::Assistant,
+                        delta.into(),
+                    ))
+                    .await?;
+                }
+            }
+            "plan" => {
+                let entries = u["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| {
+                        let check = if entry["status"] == "completed" {
+                            "x"
+                        } else {
+                            " "
+                        };
+                        Some(format!("- [{check}] {}", entry["content"].as_str()?))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                sink.emit(Output::Item(
+                    self.plan.get_or_insert_with(id).clone(),
+                    Kind::Plan,
+                    State::Done,
+                    limited(&entries, MAX_TEXT),
+                    json!({}),
+                ))
+                .await?;
+            }
+            "tool_call" | "tool_call_update" => {
+                let Some(key) = u["toolCallId"].as_str() else {
+                    return Ok(());
+                };
+                self.finish_text(sink, "commentary").await?;
+                let (call, title) = self
+                    .calls
+                    .entry(key.into())
+                    .or_insert_with(|| (id(), "Grok".into()));
+                if let Some(name) = u["title"].as_str() {
+                    *title = limited(name, 256)
+                }
+                let state = match u["status"].as_str() {
+                    Some("completed") => State::Done,
+                    Some("failed") => State::Failed,
+                    _ => State::Streaming,
+                };
+                let meta = json!({"call_id":call,"title":title});
+                sink.emit(Output::Item(
+                    call.clone(),
+                    Kind::ToolCall,
+                    state,
+                    title.clone(),
+                    meta.clone(),
+                ))
+                .await?;
+                let text = u["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| v["type"] == "content" && v["content"]["type"] == "text")
+                    .filter_map(|v| v["content"]["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
+                    sink.emit(Output::Item(
+                        format!("{call}/result"),
+                        Kind::ToolResult,
+                        state,
+                        limited(&text, MAX_TEXT),
+                        meta,
+                    ))
+                    .await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn run(
+    sink: &Sink,
+    mut rx: mpsc::Receiver<Input>,
+    path: PathBuf,
+    summary: Summary,
+    instructions: Option<String>,
+    resume: Option<String>,
+) -> Result<()> {
+    let source = summary.model_source.context("未指定 Grok 模型")?;
+    let mut key = source.model_provider;
+    let mut cmd = Command::new(path);
+    let approve = summary.settings.permission_mode.as_deref() == Some("always-approve");
+    cmd.current_dir(&summary.cwd)
+        .args(["agent", "--no-leader", "--model", &key]);
+    if approve {
+        cmd.arg("--always-approve");
+    }
+    if let Some(effort) = &summary.settings.effort {
+        cmd.arg("--reasoning-effort").arg(effort);
+    }
+    let auto = summary.settings.permission_mode.as_deref() == Some("auto");
+    cmd.arg("stdio");
+    let mut server = AppServer::launch(&mut cmd)?;
+    let session=timeout(Duration::from_secs(30),async{
+        let hello=request(&mut server,1,"initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"helmr","version":env!("CARGO_PKG_VERSION")}})).await?;
+        ensure!(hello["protocolVersion"]==1,"Grok ACP 版本不兼容");
+        let mut params=json!({"cwd":summary.cwd,"mcpServers":[],"_meta":{"yoloMode":approve,"autoMode":auto}});
+        let method=if let Some(s)=&resume{
+            params["sessionId"]=json!(s);
+            "session/load"
+        }else{
+            if let Some(rules)=instructions{params["_meta"]["rules"]=json!(rules);}
+            "session/new"
+        };
+        let state=request(&mut server,2,method,params).await?;
+        let selected=state["models"]["currentModelId"].as_str().or_else(||{
+            state["configOptions"].as_array()?.iter().find(|o|o["id"]=="model")?["currentValue"].as_str()
+        });
+        ensure!(selected==Some(key.as_str()),"Grok 实际使用的模型与选择不一致，未发送消息");
+        if let Some(effort)=&summary.settings.effort {
+            ensure!(state["configOptions"].as_array().is_some_and(|list|list.iter().any(|v|v["id"]=="reasoning_effort" && v["currentValue"]==*effort)),"Grok 未确认所选思考强度，未发送消息");
+        }
+        let session=resume.or_else(||state["sessionId"].as_str().map(String::from)).context("Grok 未返回会话 ID")?;
+        Ok::<_,anyhow::Error>(session)
+    }).await.context("Grok 启动超时")??;
+    sink.emit(Output::Ready(session.clone())).await?;
+    let mut turn = None::<Turn>;
+    let mut n = 2u64;
+    loop {
+        let msg = tokio::select! {
+            cmd=rx.recv()=>{
+                match cmd{
+                    None=>return Ok(()),
+                    Some(Input::Start(text,paths,options))=>{
+                        ensure!(turn.is_none(),"上一轮 Grok 对话尚未结束");
+                        if let Some(next)=options {
+                        let target=next.source.model_provider;
+                        for (name,value) in [("model",(target!=key).then_some(&target)),("reasoning_effort",next.settings.effort.as_ref())] {
+                            let Some(value)=value else {continue};
+                            n+=1;
+                            let params=json!({"sessionId":session,"configId":name,"value":{"value":value}});
+                            let result=timeout(Duration::from_secs(30),request(&mut server,n,"session/set_config_option",params)).await.context("Grok 应用配置超时")??;
+                            ensure!(result["configOptions"].as_array().is_some_and(|list|list.iter().any(|v|v["id"]==name && v["currentValue"]==*value)),"Grok 未确认所选模型或思考强度，未发送消息");
+                        }
+                        key=target;
+                    }
+                    let (text,mut prompt)=tokio::task::spawn_blocking(move||attachments(text,paths)).await??;
+                        if !text.is_empty(){prompt.insert(0,json!({"type":"text","text":text}));}
+                        n+=1;
+                        write(&mut server.stdin,json!({"jsonrpc":"2.0","id":n,"method":"session/prompt","params":{"sessionId":session,"prompt":prompt}})).await?;
+                        turn=Some(Turn::default());
+                    }
+                    Some(Input::Interrupt)=>{
+                        if let Some(t)=&mut turn{
+                            t.stopping=true;
+                            write(&mut server.stdin,json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}})).await?;
+                            for (action,request) in t.permissions.drain(){
+                                request.answer(&mut server,false).await?;
+                                sink.emit(Output::Resolved(action)).await?;
+                            }
+                        }
+                    }
+                    Some(Input::Answer(action,answer))=>{
+                        if let Some(request)=turn.as_mut().and_then(|t|t.permissions.remove(&action)){
+                            request.answer(&mut server,answer=="accept").await?;
+                        }
+                    }
+                }
+                continue;
+            }
+            msg=read(&mut server)=>msg?,
+        };
+        if let Some(method) = msg["method"].as_str() {
+            let params = &msg["params"];
+            if msg.get("id").is_some() {
+                if method == "session/request_permission"
+                    && params["sessionId"] == session
+                    && let Some(t) = &mut turn
+                    && !t.stopping
+                    && let Some(request) = Permission::parse(&msg)
+                {
+                    let action = id();
+                    t.permissions.insert(action.clone(), request);
+                    let call = &params["toolCall"];
+                    let detail = json!({"reason":call["title"],"参数":call["rawInput"],"位置":call["locations"]});
+                    sink.emit(Output::Item(
+                        action,
+                        Kind::Approval,
+                        State::Pending,
+                        String::new(),
+                        json!({"method":method,"options":["accept","decline"],"detail":detail}),
+                    ))
+                    .await?;
+                } else {
+                    unsupported(&mut server, &msg).await?;
+                }
+            } else if method == "session/update"
+                && params["sessionId"] == session
+                && let Some(t) = &mut turn
+            {
+                t.update(sink, &params["update"]).await?;
+            }
+        } else if msg["id"] == n
+            && let Some(mut t) = turn.take()
+        {
+            for pending in t.permissions.drain().map(|(key, _)| key) {
+                sink.emit(Output::Resolved(pending)).await?;
+            }
+            let reason = msg["result"]["stopReason"].as_str();
+            let status = if t.stopping || reason == Some("cancelled") {
+                "interrupted"
+            } else if msg.get("error").is_none() && reason == Some("end_turn") {
+                "completed"
+            } else {
+                bail!("Grok 未正常完成请求，请检查登录和模型配置")
+            };
+            t.finish_text(sink, "final_answer").await?;
+            sink.emit(Output::End(status, None)).await?;
+        }
+    }
+}

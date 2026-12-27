@@ -1,0 +1,737 @@
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::{fs::PermissionsExt, net::UnixStream},
+    path::PathBuf,
+    process::{Child, Command},
+    thread::sleep,
+    time::Duration,
+};
+
+struct Daemon {
+    home: PathBuf,
+    child: Option<Child>,
+}
+
+impl Daemon {
+    fn new() -> Self {
+        let home = std::env::temp_dir().join(format!("hm-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        Self { home, child: None }
+    }
+
+    fn start(&mut self) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_helmr-core"))
+            .env("HELMR_HOME", &self.home)
+            .env("CODEX_HOME", &self.home)
+            .env("PI_CODING_AGENT_DIR", &self.home)
+            .env("GROK_HOME", &self.home)
+            .env("PATH", &self.home)
+            .args(["daemon", "--fake"])
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if UnixStream::connect(self.home.join("core.sock")).is_ok() {
+                self.child = Some(child);
+                return;
+            }
+            assert!(child.try_wait().unwrap().is_none());
+            sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("daemon startup timeout")
+    }
+
+    fn connect(&self) -> Client {
+        let socket = UnixStream::connect(self.home.join("core.sock")).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut client = Client {
+            reader: BufReader::new(socket),
+            queued: VecDeque::new(),
+            id: 0,
+        };
+        let token = fs::read_to_string(self.home.join("core.token")).unwrap();
+        client.call(
+            "hello",
+            json!({"client":"tests","token":token,"protocol":1}),
+        );
+        client
+    }
+
+    fn stop(&mut self) {
+        self.connect().call("core.stop", json!({}));
+        assert!(self.child.take().unwrap().wait().unwrap().success());
+    }
+}
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.home);
+    }
+}
+
+#[test]
+fn bridge_exits_when_daemon_stops_with_ssh_input_still_open() {
+    use std::process::Stdio;
+
+    let mut daemon = Daemon::new();
+    daemon.start();
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_helmr-core"))
+        .arg("bridge")
+        .env("HELMR_HOME", &daemon.home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let hello =
+        json!({"method":"hello", "id":1, "params":{"protocol":1, "token":"", "client":"test"}});
+    writeln!(bridge.stdin.as_mut().unwrap(), "{hello}").unwrap();
+    let mut line = String::new();
+    BufReader::new(bridge.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["ok"], true);
+
+    daemon.stop();
+    // wait() would close stdin itself, hiding a bridge stuck on an idle SSH channel.
+    for _ in 0..200 {
+        if let Some(status) = bridge.try_wait().unwrap() {
+            assert!(status.success());
+            return;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    let _ = bridge.kill();
+    let _ = bridge.wait();
+    panic!("bridge failed to signal the closed daemon connection");
+}
+
+struct Client {
+    reader: BufReader<UnixStream>,
+    queued: VecDeque<Value>,
+    id: u64,
+}
+impl Client {
+    fn read(&mut self) -> Value {
+        let mut line = String::new();
+        assert!(
+            self.reader.read_line(&mut line).unwrap() > 0,
+            "unexpected disconnect"
+        );
+        serde_json::from_str(&line).unwrap()
+    }
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        writeln!(
+            self.reader.get_mut(),
+            "{}",
+            json!({"method":method,"id":self.id,"params":params})
+        )
+        .unwrap();
+        loop {
+            let msg = self.read();
+            if msg["id"] == self.id {
+                return msg;
+            }
+            assert!(msg.get("event").is_some());
+            self.queued.push_back(msg);
+        }
+    }
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let msg = self.request(method, params);
+        assert_eq!(msg["ok"], true, "{method}: {msg}");
+        msg["result"].clone()
+    }
+    fn event(&mut self, name: &str) -> Value {
+        loop {
+            let msg = self.queued.pop_front().unwrap_or_else(|| self.read());
+            if msg["event"] == name {
+                return msg["data"].clone();
+            }
+        }
+    }
+    fn snapshot(&mut self, session: &Value) -> Value {
+        self.call("session.subscribe", json!({"session":session}));
+        self.event("session.snapshot")
+    }
+    fn send(&mut self, session: &Value, op: &str, text: &str) -> Value {
+        self.call(
+            "message.send",
+            json!({"session":session,"mode":"start","op_id":op,"text":text}),
+        )
+    }
+}
+
+#[test]
+fn replay_approval_interrupt_and_recovery() {
+    let mut daemon = Daemon::new();
+    daemon.start();
+    let mut unauth = BufReader::new(UnixStream::connect(daemon.home.join("core.sock")).unwrap());
+    writeln!(
+        unauth.get_mut(),
+        r#"{{"id":1,"method":"core.stop","params":{{}}}}"#
+    )
+    .unwrap();
+    let mut line = String::new();
+    unauth.read_line(&mut line).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["error"]["code"],
+        "unauthorized"
+    );
+
+    let mut a = daemon.connect();
+    let mut b = daemon.connect();
+    b.call("session.list", json!({"watch":true}));
+    let s = a.call(
+        "session.create",
+        json!({"op_id":"new","provider":"fake","cwd":daemon.home}),
+    )["id"]
+        .clone();
+    assert_eq!(b.event("session.changed")["summary"]["id"], s);
+    let base = a.snapshot(&s)["seq"].as_u64().unwrap();
+    let raw = "中文\n\n```rust\nfn main(){}\n```";
+    let result = a.send(&s, "send", raw);
+    assert_eq!(a.send(&s, "send", raw), result);
+    let mut seq = base;
+    let mut text = String::new();
+    loop {
+        let msg = a.queued.pop_front().unwrap_or_else(|| a.read());
+        seq += 1;
+        assert_eq!(msg["data"]["seq"], seq);
+        if msg["event"] == "item.append_text" {
+            text.push_str(msg["data"]["delta"].as_str().unwrap());
+        }
+        if msg["event"] == "turn.done" {
+            break;
+        }
+    }
+    assert_eq!(text, format!("**fake**\n\n{raw}"));
+    let info = b.call("session.subscribe", json!({"session":s,"from_seq":base}));
+    assert_eq!(info["mode"], "delta");
+    assert_eq!(b.event("turn.done")["seq"], seq);
+    drop(a);
+    let turn = b.send(&s, "blocking", "/approve");
+    while b.event("session.changed")["summary"]["status"] != "blocked" {}
+    let mut a = daemon.connect();
+    let enqueue = |op: &str, text: &str| json!({"op_id":op,"mode":"queue","text":text,"session":s,"turn_id":turn["turn_id"]});
+    let q = b.call("message.send", enqueue("later", "下一步"));
+    assert_eq!(q, b.call("message.send", enqueue("later", "下一步")));
+    let withdraw = b.call("message.send", enqueue("withdraw", "撤回"));
+    b.call(
+        "queue.cancel",
+        json!({"session":s,"op_id":"cancel","item_id":withdraw["item_id"]}),
+    );
+    let snapshot = a.snapshot(&s);
+    assert_eq!(snapshot["queue"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["queue"][0]["id"], q["item_id"]);
+    let action = &snapshot["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "approval")
+        .unwrap()["meta"]["action_id"];
+    let mut answer = json!({"session":s,"op_id":"first","turn_id":turn["turn_id"],"action_id":action,"decision":"decline"});
+    a.call("approval.answer", answer.clone());
+    answer["op_id"] = json!("second");
+    assert_eq!(b.request("approval.answer", answer)["ok"], false);
+    a.event("turn.done");
+    let started = a.event("item.upsert");
+    assert_eq!(started["item"]["id"], q["item_id"]);
+    assert_eq!(a.event("turn.done")["outcome"], "completed");
+    assert_eq!(
+        a.request("message.send", enqueue("late", "不应执行"))["error"]["code"],
+        "stale_turn"
+    );
+    let turn = a.send(&s, "wait", "/wait");
+    a.call("message.send",json!({"session":s,"mode":"queue","op_id":"on-stop","turn_id":turn["turn_id"],"text":"取消时保留"}));
+    b.call(
+        "run.interrupt",
+        json!({"session":s,"turn_id":turn["turn_id"],"op_id":"stop"}),
+    );
+    assert_eq!(a.event("turn.done")["outcome"], "interrupted");
+    let cancelled = a.snapshot(&s);
+    assert!(cancelled.get("queue").is_none());
+    assert!(
+        cancelled["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["text"] == "取消时保留" && i["state"] == "cancelled")
+    );
+    daemon.stop();
+    let path = daemon
+        .home
+        .join("sessions")
+        .join(format!("{}.jsonl", s.as_str().unwrap()));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"{\"partial\":")
+        .unwrap();
+    daemon.start();
+    let mut c = daemon.connect();
+    assert_eq!(
+        c.call("operation.get", json!({"op_id":"send"}))["result"],
+        result
+    );
+    let recovered = c.snapshot(&s);
+    assert_eq!(recovered["info"]["status"], "failed");
+    assert_eq!(recovered["items"][1]["text"], text);
+    daemon.stop();
+}
+
+#[test]
+fn codex_stdio_converts_requests_and_final_text() {
+    let mut daemon = Daemon::new();
+    let exe = daemon.home.join("codex");
+    let cfg = daemon.home.join("config.toml");
+    let base = r#"
+model = "test-model"
+model_provider = "local"
+[model_providers.local]
+name = "Local"
+experimental_bearer_token = "private-fixture"
+"#;
+    fs::write(&cfg, base).unwrap();
+    let profile = daemon.home.join("review.config.toml");
+    fs::write(
+        &profile,
+        r#"
+model_provider = "alternate"
+model_catalog_json = "catalog.json"
+[model_providers.alternate]
+name = "Review"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        daemon.home.join("catalog.json"),
+        r#"{"models":[{"slug":"test-model","supported_reasoning_levels":[{"effort":"high"}],"service_tiers":[{"id":"priority"}]},{"slug":"hidden","visibility":"hide"}]}"#,
+    )
+    .unwrap();
+    fs::write(&exe,r##"#!/bin/sh
+set -eu
+echo launched > "$CODEX_HOME/started"
+[ "$1" = "--profile" ] && [ "$2" = "review" ] && [ "$3" = "app-server" ] || exit 1
+expect() {
+  IFS= read -r line
+  case "$line" in *"$1"*) ;; *) exit 1 ;; esac
+}
+expect '"initialize"'
+echo '{"id":1,"result":{}}'
+expect '"initialized"'
+expect '"thread/start"'
+case "$line" in *'"modelProvider":"alternate"'*) ;; *) exit 1 ;; esac
+case "$line" in *'"developerInstructions"'*'Review only'*'use rust'*) ;; *) exit 1 ;; esac
+case "$line" in *'"model":"test-model"'*) ;; *) exit 1 ;; esac
+echo '{"id":2,"result":{"thread":{"id":"thread"}}}'
+expect '"turn/start"'
+case "$line" in *'"effort":"high"'*'"sandboxPolicy":{"type":"workspaceWrite"}'*'"serviceTier":"priority"'*) ;; *) exit 1 ;; esac
+case "$line" in *'Review only'*|*'use rust'*) exit 1 ;; esac
+case "$line" in *'"type":"localImage"'*'Attached file:'*'hello'*) ;; *) exit 1 ;; esac
+echo '{"id":3,"result":{"turn":{"id":"t"}}}'
+echo '{"id":"rpc1","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"c","command":"echo test"}}'
+expect '"id":"rpc1","result":{"decision":"decline"}'
+echo '{"id":99,"method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"t","itemId":"q","questions":[{"id":"q1","question":"Which?"}]}}'
+expect '"id":99,"result":{"answers":{"q1":{"answers":["one"]}}}'
+echo '{"method":"turn/plan/updated","params":{"threadId":"thread","turnId":"t","plan":[{"step":"Build","status":"inProgress"}]}}'
+echo '{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"thread","turnId":"t","itemId":"r","delta":"Public"}}'
+echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"id":"r","type":"reasoning","summary":["Public summary"],"content":["do-not-store"]}}}'
+echo '{"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"id":"cmd","type":"commandExecution","command":"echo hello"}}}'
+echo '{"method":"item/commandExecution/outputDelta","params":{"threadId":"thread","turnId":"t","itemId":"cmd","delta":"hel"}}'
+echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"id":"cmd","type":"commandExecution","command":"echo hello","aggregatedOutput":"hello","exitCode":0}}}'
+echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"id":"edit","type":"fileChange","changes":[{"path":"a.rs","diff":"+ok"}]}}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"t","itemId":"m","delta":"# He"}}'
+echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"m","text":"# Hello"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
+expect '"turn/start"'
+echo '{"id":4,"result":{"turn":{"id":"t2"}}}'
+expect '"turn/interrupt"'
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t2","status":"interrupted"}}}'
+read -r line
+"##).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    daemon.start();
+    let mut c = daemon.connect();
+    let models = c.call("provider.models", json!({"provider":"codex"}));
+    let list = models["models"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["source"]["model_provider"], "local");
+    assert_eq!(list[0]["current"], true);
+    assert_eq!(list[1]["id"], "test-model");
+    assert_eq!(list[1]["source"]["profile"], "review");
+    assert!(!models.to_string().contains("private-fixture"));
+    assert!(!daemon.home.join("started").exists());
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), base);
+    assert_eq!(c.request("session.create",json!({"op_id":"unknown","provider":"codex","cwd":daemon.home,"model":"hidden","model_source":list[1]["source"]}))["error"]["code"], "model_not_configured");
+    assert_eq!(c.request("bot.save",json!({"bot":{"name":"Invalid","provider":"codex","model":"test-model","model_source":{"model_provider":"alternate"}}}))["ok"],false);
+    let disabled = daemon.home.join("review.disabled");
+    fs::rename(&profile, &disabled).unwrap();
+    assert_eq!(c.request("session.create",json!({"op_id":"stale","provider":"codex","cwd":daemon.home,"model":"test-model","model_source":list[1]["source"]}))["error"]["code"],"model_not_configured");
+    assert!(!daemon.home.join("started").exists());
+    fs::rename(&disabled, &profile).unwrap();
+    let bot = c.call(
+        "bot.save",
+        json!({"bot":{"name":"Reviewer","provider":"codex","model":list[1]["id"],"model_source":list[1]["source"],"instructions":"Review only","memory":"use rust","folder":daemon.home}}),
+    )["bots"][0].clone();
+    let s = c.call(
+        "session.create",
+        json!({"op_id":"codex","provider":"codex","cwd":daemon.home,"bot":{"id":bot["id"],"revision":bot["revision"],"home":true}}),
+    )["id"]
+        .clone();
+    let info = c.snapshot(&s)["info"].clone();
+    assert_eq!(info["model_source"], list[1]["source"]);
+    assert_eq!(info["model"], "test-model");
+    assert_eq!(info["capabilities"]["instructions"], true);
+    assert!(info.get("instructions").is_none());
+    let picture = daemon.home.join("示例.png");
+    fs::write(&picture, b"fixture").unwrap();
+    let options = json!({"model":"test-model","source":list[1]["source"],"settings":{"effort":"high","service_tier":"fast","permission_mode":"workspace-write"}});
+    let mut invalid = options.clone();
+    invalid["settings"]["effort"] = json!("unknown");
+    assert_eq!(c.request("message.send", json!({"session":s,"mode":"start","op_id":"invalid-setting","text":"hello","turn":invalid}))["ok"],false);
+    let turn = c.call("message.send",json!({"session":s,"mode":"start","op_id":"first","turn":options,"text":"hello","attachments":[picture,cfg]}));
+    for (kind, method, field, answer) in [
+        ("approval", "approval.answer", "decision", json!("decline")),
+        (
+            "question",
+            "question.answer",
+            "answers",
+            json!({"q1":{"answers":["one"]}}),
+        ),
+    ] {
+        let item = loop {
+            let item = c.event("item.upsert")["item"].clone();
+            assert_ne!(item["kind"], "error", "{item}");
+            if item["kind"] == kind {
+                break item;
+            }
+        };
+        c.call(
+            method,
+            json!({"op_id":kind,"session":s,"turn_id":turn["turn_id"],
+            "action_id":item["meta"]["action_id"],(field):answer}),
+        );
+    }
+    assert_eq!(c.event("item.append_text")["delta"], "Public");
+    assert_eq!(c.event("item.append_text")["delta"], "hel");
+    assert_eq!(c.event("item.append_text")["delta"], "# He");
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    let snapshot = c.snapshot(&s);
+    let items = snapshot["items"].as_array().unwrap();
+    let get = |kind: &str| items.iter().find(|i| i["kind"] == kind).unwrap();
+    assert_eq!(get("user")["blocks"][0]["type"], "image");
+    assert_eq!(get("user")["blocks"][1]["type"], "file");
+    assert_eq!(get("progress")["text"], "Public summary");
+    assert!(!snapshot.to_string().contains("do-not-store"));
+    assert_eq!(get("plan")["state"], "done");
+    assert_eq!(get("tool_result")["text"], "hello");
+    assert_eq!(
+        get("tool_result")["meta"]["call_id"],
+        get("tool_call")["id"]
+    );
+    assert!(get("diff")["text"].as_str().unwrap().contains("+ok"));
+    let assistants = snapshot["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "assistant")
+        .collect::<Vec<_>>();
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(assistants[0]["text"], "# Hello");
+    let turn = c.send(&s, "second", "stop");
+    c.call(
+        "run.interrupt",
+        json!({"session":s,"turn_id":turn["turn_id"],"op_id":"interrupt"}),
+    );
+    assert_eq!(c.event("turn.done")["outcome"], "interrupted");
+    c.call("session.close", json!({"op_id":"close","session":s}));
+    daemon.stop();
+}
+
+#[test]
+fn history_and_snapshot_after_replay_window_expires() {
+    let mut daemon = Daemon::new();
+    daemon.start();
+    let mut c = daemon.connect();
+    let s = c.call(
+        "session.create",
+        json!({"op_id":"create","provider":"fake","cwd":daemon.home}),
+    )["id"]
+        .clone();
+    c.snapshot(&s);
+    for n in 0..20 {
+        c.send(&s, &format!("send-{n}"), &format!("message {n}"));
+        c.event("turn.done");
+    }
+    let mut later = daemon.connect();
+    let subscribed = later.call("session.subscribe", json!({"session":s,"from_seq":1}));
+    assert_eq!(subscribed["mode"], "snapshot");
+    let snapshot = later.event("session.snapshot");
+    assert_eq!(snapshot["seq"], subscribed["through_seq"]);
+    let mut before = snapshot["before"].clone();
+    let mut items = snapshot["items"].as_array().unwrap().clone();
+    while !before.is_null() {
+        let page = later.call(
+            "session.history",
+            json!({"session":s,"before":before,"limit":3}),
+        );
+        assert!(page["items"].as_array().unwrap().len() <= 3);
+        assert_ne!(before, page["before"]);
+        before = page["before"].clone();
+        items.splice(0..0, page["items"].as_array().unwrap().clone());
+    }
+    assert_eq!(items.len(), 40);
+    for (n, pair) in items.chunks_exact(2).enumerate() {
+        assert_eq!(pair[0]["text"], format!("message {n}"));
+        assert_eq!(pair[1]["text"], format!("**fake**\n\nmessage {n}"));
+        assert_eq!(pair[1]["state"], "done");
+    }
+    daemon.stop();
+}
+
+#[test]
+fn bot_schedule_survives_restart_without_a_desktop() {
+    let mut daemon = Daemon::new();
+    daemon.start();
+    let mut client = daemon.connect();
+    let bot = client.call(
+        "bot.save",
+        json!({"bot":{
+            "provider":"fake", "folder":daemon.home, "name":"Report",
+            "task":"scheduled report", "every_minutes":60
+        }}),
+    )["bots"][0]
+        .clone();
+    assert!(bot["next_run"].is_u64());
+    let stopped = client.call("bot.enable", json!({"enabled":false}));
+    assert!(stopped["bots"][0]["next_run"].is_null());
+    daemon.stop();
+    daemon.start();
+    let mut client = daemon.connect();
+    assert_eq!(client.call("bot.list", json!({}))["enabled"], false);
+    client.call("bot.enable", json!({"enabled":true}));
+    daemon.stop();
+
+    // Simulate a due occurrence without waiting for the hourly interval.
+    let path = daemon.home.join("bots.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["bots"][0]["next_run"] = json!(1);
+    fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+    daemon.start();
+    let mut client = daemon.connect();
+    for _ in 0..100 {
+        let sessions = client.call("session.list", json!({}))["sessions"].clone();
+        if sessions[0]["status"] == "idle" && sessions[0]["last_completed_seq"].is_u64() {
+            assert_eq!(sessions.as_array().unwrap().len(), 1);
+            assert_eq!(sessions[0]["bot_id"], bot["id"]);
+            assert_eq!(sessions[0]["bot_home"], false);
+            assert_eq!(sessions[0]["title"], "scheduled report");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("scheduled job never completed");
+}
+
+#[test]
+fn pi_discovery_and_explicit_model_roundtrip() {
+    let mut daemon = Daemon::new();
+    daemon.start();
+    let mut c = daemon.connect();
+    let exe = daemon.home.join("pi");
+    let providers = |c: &mut Client| {
+        c.call("provider.list", json!({}))["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["id"] == "pi")
+            .count()
+    };
+    assert_eq!(providers(&mut c), 0);
+    fs::write(&exe,r#"#!/bin/sh
+while IFS= read -r line; do
+case "$line" in
+  *set_model*) id=${line#*'"id":"'}; id=${id%%'"'*}; printf '{"id":"%s","type":"response","success":true,"data":{"provider":"demo","id":"demo-2"}}\n' "$id" ;;
+  *get_state*) echo '{"id":"init","type":"response","command":"get_state","success":true,"data":{"thinkingLevel":"high","model":{"provider":"demo","id":"demo-model"}}}' ;;
+  *prompt*)
+    echo '{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+    echo '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"HIDDEN"}}'
+    echo '{"type":"tool_execution_start","toolCallId":"r","toolName":"read","args":{"path":"README.md"}}'
+    echo '{"type":"tool_execution_end","toolCallId":"r","toolName":"read","result":{"content":[{"type":"text","text":"OK"}]}}'
+    echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Pi "}}'
+    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"HIDDEN"},{"type":"text","text":"Pi **OK**"}],"stopReason":"stop"}}'
+    echo '{"type":"agent_end","willRetry":false}'
+    echo '{"type":"agent_settled","aborted":false}' ;;
+esac
+done
+"#).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(providers(&mut c), 1);
+    let settings = daemon.home.join("settings.json");
+    let initial = r#"{"defaultProvider":"demo","defaultModel":"stale"}"#;
+    fs::write(&settings, initial).unwrap();
+    fs::write(daemon.home.join("models.json"),r#"{"providers":{"demo":{"apiKey":"sensitive","models":[{"id":"demo-model","reasoning":true,"thinkingLevelMap":{"off":null,"max":"max"}},{"id":"demo-2"}]}}}"#).unwrap();
+    let options = c.call("provider.models", json!({"provider":"pi"}));
+    assert!(!options.to_string().contains("sensitive"));
+    assert_eq!(options["models"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        options["models"][0]["controls"]["effort_levels"],
+        json!(["minimal", "low", "medium", "high", "max"])
+    );
+    assert_eq!(options["models"][0]["current"], false);
+    assert_eq!(
+        c.request(
+            "session.create",
+            json!({"op_id":"stale","provider":"pi","cwd":daemon.home})
+        )["error"]["code"],
+        "model_not_configured"
+    );
+    let s=c.call("session.create",json!({"op_id":"create","provider":"pi","cwd":daemon.home,"model":"demo-model","settings":{"effort":"high"},"model_source":options["models"][0]["source"]}))["id"].clone();
+    let _ = c.snapshot(&s);
+    c.send(&s, "first", "hello");
+    assert_eq!(c.event("item.append_text")["delta"], "Pi ");
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    let snapshot = c.snapshot(&s);
+    assert!(!snapshot.to_string().contains("HIDDEN"));
+    assert!(
+        snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"] == "Pi **OK**")
+    );
+    c.call("message.send",json!({"op_id":"switch","session":s,"mode":"start","text":"another","turn":{"model":"demo-2","source":options["models"][1]["source"],"settings":{}}}));
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    assert_eq!(c.snapshot(&s)["info"]["model"], "demo-2");
+    assert_eq!(fs::read_to_string(settings).unwrap(), initial);
+    fs::remove_file(exe).unwrap();
+    assert_eq!(providers(&mut c), 0);
+}
+
+#[test]
+fn grok_uses_catalog_key_and_requests_one_time_permission() {
+    let mut daemon = Daemon::new();
+    let config = daemon.home.join("config.toml");
+    let raw = r#"
+[models]
+default="gateway"
+default_reasoning_effort="medium"
+allowed_models=["gate*"]
+[model.gateway]
+model="demo-model"
+name="Local provider"
+api_key="private-test-key"
+[model.gateway-hidden]
+model="hidden"
+hidden=true
+[model.other]
+model="other"
+"#;
+    fs::write(&config, raw).unwrap();
+    let exe = daemon.home.join("grok");
+    fs::write(&exe,r#"#!/bin/sh
+[ "$*" = 'agent --no-leader --model gateway --reasoning-effort high stdio' ] || exit 1
+while IFS= read -r line; do
+ case "$line" in
+  *initialize*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}';;
+  *session/new*) echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","configOptions":[{"id":"reasoning_effort","currentValue":"high"}],"models":{"currentModelId":"gateway"}}}';;
+  *session/prompt*pause*) ;;
+  *session/prompt*)
+   echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"ignore-this"}}}}'
+   echo '{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"title":"Edit file"},"options":[{"kind":"allow_always","optionId":"persistent"},{"kind":"allow_once","optionId":"once"},{"kind":"reject_once","optionId":"no"}]}}';;
+  *session/cancel*) echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}';;
+  *'"optionId":"once"'*)
+   echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}'
+   echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}';;
+  *) exit 2;;
+ esac
+done
+"#).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    daemon.start();
+    let mut c = daemon.connect();
+    let models = c.call("provider.models", json!({"provider":"grok"}))["models"].clone();
+    assert_eq!(models.as_array().unwrap().len(), 1);
+    assert!(!models.to_string().contains("private-test-key"));
+    assert_eq!(models[0]["id"], "demo-model");
+    assert_eq!(models[0]["source"]["model_provider"], "gateway");
+    let s = c.call(
+        "session.create",
+        json!({"provider":"grok","cwd":daemon.home,"op_id":"new","settings":{"effort":"high"}}),
+    )["id"]
+        .clone();
+    c.snapshot(&s);
+    let turn = c.send(&s, "first", "check");
+    let action = loop {
+        let item = c.event("item.upsert")["item"].clone();
+        assert_ne!(item["kind"], "error", "{item}");
+        if item["kind"] == "approval" {
+            break item["meta"]["action_id"].clone();
+        }
+    };
+    c.call("approval.answer",json!({"op_id":"answer","session":s,"action_id":action,"turn_id":turn["turn_id"],"decision":"accept"}));
+    assert_eq!(c.event("item.append_text")["delta"], "done");
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    assert!(!c.snapshot(&s).to_string().contains("ignore-this"));
+    let turn = c.send(&s, "second", "pause");
+    c.call(
+        "run.interrupt",
+        json!({"op_id":"interrupt","session":s,"turn_id":turn["turn_id"]}),
+    );
+    assert_eq!(c.event("turn.done")["outcome"], "interrupted");
+    assert_eq!(fs::read_to_string(config).unwrap(), raw);
+}
+
+#[test]
+fn workspace_is_versioned_shared_and_durable() {
+    let mut d = Daemon::new();
+    d.start();
+    let mut editor = d.connect();
+    let mut other = d.connect();
+    let initial = other.call("workspace.get", json!({"watch":true}));
+    assert_eq!(initial["revision"], 0);
+    let root = d.home.to_str().unwrap();
+    let tree = d.home.join("feature");
+    let doc = json!({"spaces":["team","personal"],"projects":[{"folder":root,"group":"team","color":5}],
+        "worktrees":{tree.to_str().unwrap():{"space":root,"branch":"feature"}}});
+    let write = json!({"revision":0,"workspace":doc,"hosts":["build-host"]});
+    let saved = editor.call("workspace.save", write.clone());
+    assert_eq!(other.event("workspace.changed"), saved);
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(
+        other.request("workspace.save", write.clone())["error"]["code"],
+        "conflict"
+    );
+    let mut invalid = write;
+    invalid["revision"] = json!(1);
+    invalid["workspace"]["projects"][0]["group"] = json!("absent");
+    assert_eq!(
+        other.request("workspace.save", invalid)["error"]["code"],
+        "invalid_params"
+    );
+    assert_eq!(
+        other.call("machine.list", json!({}))["hosts"],
+        json!(["build-host"])
+    );
+    d.stop();
+    d.start();
+    assert_eq!(d.connect().call("workspace.get", json!({})), saved);
+    let output = Command::new(env!("CARGO_BIN_EXE_helmr-core"))
+        .env("HELMR_HOME", &d.home)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    d.stop();
+}
