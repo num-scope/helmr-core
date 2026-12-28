@@ -28,7 +28,13 @@ pub(crate) const DRIVERS: &[Driver] = &[
         name: "Codex",
         transport: Transport::Codex,
         catalog: crate::codex_config::models,
-        permissions: &["read-only", "workspace-write", "danger-full-access"],
+        permissions: &[
+            "read-only",
+            "workspace-write",
+            "auto-review",
+            "danger-full-access",
+            "native",
+        ],
         resume: true,
         questions: true,
     },
@@ -38,7 +44,7 @@ pub(crate) const DRIVERS: &[Driver] = &[
         transport: Transport::Pi,
         catalog: |_| crate::pi_config::models(),
         permissions: &[],
-        resume: false,
+        resume: true,
         questions: false,
     },
     Driver {
@@ -46,7 +52,7 @@ pub(crate) const DRIVERS: &[Driver] = &[
         name: "Grok",
         transport: Transport::AcpGrok,
         catalog: |_| crate::grok_config::models(),
-        permissions: &["on-request", "auto", "always-approve"],
+        permissions: &["on-request", "auto", "always-approve", "native"],
         resume: true,
         questions: false,
     },
@@ -160,12 +166,17 @@ impl Driver {
             turn_options: true,
             images: true,
             permission_modes: self.permissions.iter().map(|s| s.to_string()).collect(),
+            permission_change: self.resume && !self.permissions.is_empty(),
             ..Default::default()
         }
     }
     pub fn can_update(&self, s: &Summary, next: &TurnOptions) -> bool {
         match self.transport {
-            Transport::Codex => s.model_source.as_ref() == Some(&next.source),
+            Transport::Codex => {
+                s.model_source.as_ref() == Some(&next.source)
+                    && (next.settings.permission_mode.as_deref() != Some("native")
+                        || s.settings.permission_mode == next.settings.permission_mode)
+            }
             Transport::AcpGrok => s.settings.permission_mode == next.settings.permission_mode,
             Transport::Pi => true,
         }
@@ -192,7 +203,7 @@ impl Driver {
     ) -> anyhow::Result<()> {
         match self.transport {
             Transport::Codex => codex::run(sink, rx, path, summary, instructions, resume).await,
-            Transport::Pi => pi::run(sink, rx, path, summary, instructions).await,
+            Transport::Pi => pi::run(sink, rx, path, summary, instructions, resume).await,
             Transport::AcpGrok => grok::run(sink, rx, path, summary, instructions, resume).await,
         }
     }

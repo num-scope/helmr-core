@@ -179,6 +179,25 @@ pub enum Command {
     StopIfIdle {},
     #[serde(rename = "provider.list")]
     Providers {},
+    #[serde(rename = "provider.threads")]
+    Threads {
+        #[serde(default)]
+        ticket: String,
+        provider: String,
+        folders: Vec<String>,
+        cursor: Option<String>,
+    },
+    #[serde(rename = "session.open_thread")]
+    OpenThread {
+        op_id: String,
+        handle: String,
+        model: Option<String>,
+        model_source: Option<ModelSource>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+    },
+    #[serde(rename = "provider.preview")]
+    Preview { handle: String },
     #[serde(rename = "workspace.complete")]
     Complete {
         cwd: String,
@@ -271,6 +290,12 @@ pub enum Command {
     Close { session: String, op_id: String },
     #[serde(rename = "session.resume")]
     Resume { session: String, op_id: String },
+    #[serde(rename = "session.permission")]
+    Permission {
+        session: String,
+        op_id: String,
+        mode: String,
+    },
     #[serde(rename = "attachment.put")]
     AttachmentPut {
         name: String,
@@ -363,6 +388,8 @@ pub struct Capabilities {
     pub instructions: bool,
     pub effort_levels: Vec<String>,
     pub permission_modes: Vec<String>,
+    #[serde(default)]
+    pub permission_change: bool,
     pub slash_commands: bool,
 }
 

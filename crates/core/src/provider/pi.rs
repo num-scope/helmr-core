@@ -1,4 +1,4 @@
-//! Pi RPC. Keep the agent process alive across turns, without persisting a Pi session.
+//! Pi RPC. Only discovery runs without a persistent session.
 use super::{Input, Output, Sink, limited, write};
 use crate::{id, ipc::bounded_frame};
 use anyhow::{Context, Result, ensure};
@@ -60,7 +60,6 @@ fn command(path: &Path, cwd: &Path) -> Result<Command> {
     cmd.current_dir(cwd).args([
         "--mode",
         "rpc",
-        "--no-session",
         "--no-extensions",
         "--no-mcp",
         "--no-approve",
@@ -74,7 +73,7 @@ fn command(path: &Path, cwd: &Path) -> Result<Command> {
 }
 
 pub(super) async fn commands(path: &Path, cwd: &Path) -> Result<Value> {
-    let mut server = super::AppServer::launch(&mut command(path, cwd)?)?;
+    let mut server = super::AppServer::launch(command(path, cwd)?.arg("--no-session"))?;
     let mut data = rpc(
         &mut server.stdin,
         &mut server.stdout,
@@ -93,6 +92,7 @@ pub(super) async fn run(
     path: PathBuf,
     summary: Summary,
     instructions: Option<String>,
+    resume: Option<String>,
 ) -> Result<()> {
     let mut provider = summary
         .model_source
@@ -100,6 +100,14 @@ pub(super) async fn run(
         .model_provider;
     let mut model = summary.model.context("Pi 未指定模型")?;
     let mut cmd = command(&path, Path::new(&summary.cwd))?;
+    if let Some(file) = &resume {
+        let path = Path::new(file);
+        ensure!(
+            path.is_absolute() && path.is_file() && !path.is_symlink(),
+            "Pi 原会话文件已不可用"
+        );
+        cmd.arg("--session").arg(path);
+    }
     cmd.args(["--provider", &provider, "--model", &model]);
     if let Some(effort) = &summary.settings.effort {
         cmd.arg("--thinking").arg(effort);
@@ -130,6 +138,42 @@ pub(super) async fn run(
         "Pi 返回的供应商、模型或思考强度与选择不一致，未发送消息"
     );
 
+    if let Some(file) = resume.as_deref() {
+        ensure!(
+            state["sessionFile"].as_str() == Some(file),
+            "Pi 未能打开原会话"
+        );
+        if sink.importing {
+            let data = rpc(
+                &mut stdin,
+                &mut stdout,
+                &mut buf,
+                json!({"id":id(),"type":"get_messages"}),
+            )
+            .await?;
+            let messages = data["messages"]
+                .as_array()
+                .context("无法读取 Pi 历史对话")?
+                .iter()
+                .filter_map(|msg| {
+                    let kind = match msg["role"].as_str()? {
+                        "user" => Kind::User,
+                        "assistant" => Kind::Assistant,
+                        _ => return None,
+                    };
+                    let text = visible(msg);
+                    (!text.trim().is_empty()).then(|| (kind, limited(&text, MAX_TEXT)))
+                })
+                .collect();
+            sink.emit(Output::Transcript(messages)).await?;
+        }
+    }
+    if let Some(file) = state["sessionFile"]
+        .as_str()
+        .filter(|v| Path::new(v).is_absolute())
+    {
+        sink.ready(file).await?;
+    }
     let mut active = false;
     let mut interrupted = false;
     let mut failed = false;
@@ -285,4 +329,123 @@ pub(super) async fn run(
         };
         sink.emit(outcome).await?;
     }
+}
+
+// Pi's RPC has no list operation. Restrict metadata reads to the requested checkouts.
+pub(super) fn sessions(
+    dirs: &std::collections::HashSet<PathBuf>,
+    cursor: Option<&str>,
+) -> Result<(Vec<Value>, Value)> {
+    use std::{
+        env, fs,
+        io::{BufRead, BufReader, Read},
+        time::UNIX_EPOCH,
+    };
+    let home = crate::pi_config::directory().map_err(anyhow::Error::msg)?;
+    let settings = crate::models::read(&home.join("settings.json"), 1024 * 1024)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let custom = env::var_os("PI_CODING_AGENT_SESSION_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            settings
+                .as_ref()?
+                .get("sessionDir")?
+                .as_str()
+                .map(PathBuf::from)
+        });
+    let roots = if let Some(mut path) = custom {
+        if let Ok(relative) = path.strip_prefix("~/") {
+            path = std::env::home_dir()
+                .context("无法读取 Pi 目录")?
+                .join(relative);
+        }
+        ensure!(path.is_absolute(), "Pi 会话目录必须为绝对路径");
+        vec![path]
+    } else if dirs.is_empty() {
+        fs::read_dir(home.join("sessions"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect()
+    } else {
+        dirs.iter()
+            .map(|dir| {
+                let name = dir
+                    .to_string_lossy()
+                    .trim_start_matches('/')
+                    .replace(['/', '\\', ':'], "-");
+                home.join("sessions").join(format!("--{name}--"))
+            })
+            .collect()
+    };
+    let mut files = Vec::new();
+    for dir in roots {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "jsonl")
+                || !entry.file_type().is_ok_and(|v| v.is_file())
+            {
+                continue;
+            }
+            let Some(modified) = entry.metadata().ok().and_then(|m| m.modified().ok()) else {
+                continue;
+            };
+            files.push((
+                modified
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+                path,
+            ));
+        }
+    }
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    let start = cursor
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_default()
+        .min(files.len());
+    let end = (start + 100).min(files.len());
+    let mut rows = Vec::new();
+    for (modified, path) in &files[start..end] {
+        let Ok(file) = fs::File::open(path) else {
+            continue;
+        };
+        let mut lines = BufReader::new(file.take(64 * 1024)).lines();
+        let Some(header) = lines
+            .next()
+            .and_then(Result::ok)
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        else {
+            continue;
+        };
+        let Some(cwd) = header["cwd"].as_str() else {
+            continue;
+        };
+        if header["type"] != "session" || (!dirs.is_empty() && !dirs.contains(Path::new(cwd))) {
+            continue;
+        }
+        let mut row = json!({"id":path,"cwd":cwd,"updated":modified});
+        for line in lines.take(24).map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if v["type"] == "session_info" && v["name"].is_string() {
+                row["title"] = v["name"].clone();
+                break;
+            }
+            if v["type"] == "message" && v["message"]["role"] == "user" {
+                row["preview"] = json!(visible(&v["message"]));
+                break;
+            }
+        }
+        rows.push(row);
+    }
+    Ok((rows, json!((end < files.len()).then(|| end.to_string()))))
 }

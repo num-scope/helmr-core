@@ -3,6 +3,7 @@ pub(crate) use codex::review;
 mod driver;
 pub(crate) use driver::{DRIVERS, capabilities, driver};
 mod grok;
+pub(crate) mod native;
 mod pi;
 use crate::{EngineMsg, id};
 use anyhow::{Context, Result, bail, ensure};
@@ -29,7 +30,8 @@ pub enum Input {
 pub enum Output {
     Continuation,
     Commands(Vec<helmr_protocol::AgentCommand>),
-    Ready(String),
+    Ready { reference: String, imported: bool },
+    Transcript(Vec<(Kind, String)>),
     Delta(String, Kind, String),
     Item(String, Kind, State, String, Value),
     Resolved(String),
@@ -51,12 +53,21 @@ impl Drop for Runtime {
 }
 
 struct Sink {
+    importing: bool,
     session: String,
     generation: String,
     tx: mpsc::Sender<EngineMsg>,
 }
 
 impl Sink {
+    async fn ready(&self, reference: &str) -> Result<()> {
+        self.emit(Output::Ready {
+            reference: reference.to_owned(),
+            imported: self.importing,
+        })
+        .await
+    }
+
     async fn emit(&self, output: Output) -> Result<()> {
         self.tx
             .send(EngineMsg::Provider(
@@ -75,11 +86,13 @@ pub fn spawn(
     executable: Option<PathBuf>,
     instructions: Option<String>,
     thread: Option<String>,
+    importing: bool,
 ) -> Runtime {
     let summary = summary.clone();
     let (commands, rx) = mpsc::channel(16);
     let generation = id();
     let sink = Sink {
+        importing,
         session: summary.id.clone(),
         generation: generation.clone(),
         tx,

@@ -6,28 +6,35 @@ use std::{collections::HashMap, path::PathBuf, time::Duration};
 use tokio::{process::Command, sync::mpsc, time::timeout};
 
 impl AppServer {
-    async fn start(path: PathBuf, cwd: &std::path::Path, profile: Option<&str>) -> Result<Self> {
+    pub(super) async fn start(
+        path: PathBuf,
+        cwd: &std::path::Path,
+        profile: Option<&str>,
+    ) -> Result<Self> {
         let mut command = Command::new(path);
         if let Some(profile) = profile {
             command.arg("--profile").arg(profile);
         }
         let mut server = Self::launch(command.arg("app-server").current_dir(cwd))?;
         server.request(1, "initialize", json!({
-            "clientInfo":{"name":"helmr","title":"Helmr","version":env!("CARGO_PKG_VERSION")}
+            "clientInfo":{"name":"helmr","title":"Helmr","version":env!("CARGO_PKG_VERSION")},
+            "capabilities":{"experimentalApi":true}
         })).await?;
         write(&mut server.stdin, json!({"method":"initialized"})).await?;
         Ok(server)
     }
 
-    async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
+    pub(super) async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
         write(
             &mut self.stdin,
             json!({"id":id,"method":method,"params":params}),
         )
         .await?;
         loop {
-            let mut msg: Value =
-                serde_json::from_slice(&frame(&mut self.stdout, &mut self.buf).await?)?;
+            let mut msg: Value = serde_json::from_slice(
+                &crate::ipc::bounded_frame(&mut self.stdout, &mut self.buf, 32 * 1024 * 1024)
+                    .await?,
+            )?;
             if msg.get("method").is_some() {
                 ensure!(
                     msg.get("id").is_none(),
@@ -66,23 +73,31 @@ pub(crate) fn review(text: &str) -> Option<&str> {
 
 fn codex_options(params: &mut Value, options: &helmr_protocol::RunSettings, thread: bool) {
     let mode = options.permission_mode.as_deref().unwrap_or("read-only");
-    params["approvalPolicy"] = json!(if mode == "danger-full-access" {
-        "never"
-    } else {
-        "on-request"
-    });
-    if thread {
-        params["sandbox"] = json!(mode);
-    } else {
-        let policy = match mode {
-            "danger-full-access" => "dangerFullAccess",
-            "workspace-write" => "workspaceWrite",
-            _ => "readOnly",
+    // Omit all overrides for native mode. Older sessions without a mode stay read-only.
+    if mode != "native" {
+        let (sandbox, policy) = match mode {
+            "danger-full-access" => ("danger-full-access", "dangerFullAccess"),
+            "workspace-write" | "auto-review" => ("workspace-write", "workspaceWrite"),
+            _ => ("read-only", "readOnly"),
         };
-        params["sandboxPolicy"] = json!({"type":policy});
-        if let Some(effort) = &options.effort {
-            params["effort"] = json!(effort);
+        params["approvalPolicy"] = json!(if mode == "danger-full-access" {
+            "never"
+        } else {
+            "on-request"
+        });
+        params["approvalsReviewer"] = json!(if mode == "auto-review" {
+            "auto_review"
+        } else {
+            "user"
+        });
+        if thread {
+            params["sandbox"] = json!(sandbox);
+        } else {
+            params["sandboxPolicy"] = json!({"type":policy});
         }
+    }
+    if !thread && let Some(effort) = &options.effort {
+        params["effort"] = json!(effort);
     }
     if let Some(tier) = options.service_tier.as_deref() {
         params["serviceTier"] = if tier == "fast" {
@@ -91,6 +106,41 @@ fn codex_options(params: &mut Value, options: &helmr_protocol::RunSettings, thre
             Value::Null
         };
     }
+}
+
+// A resumed thread retains its last overrides when permission fields are omitted.
+// Resolve project defaults through Codex itself without persisting a new thread.
+async fn native_permissions(server: &mut AppServer, params: &mut Value) -> Result<()> {
+    let mut start = json!({"cwd":params["cwd"],"ephemeral":true});
+    for key in ["model", "modelProvider"] {
+        if !params[key].is_null() {
+            start[key] = params[key].clone();
+        }
+    }
+    let defaults = server.request(3, "thread/start", start).await?;
+    let id = defaults["thread"]["id"]
+        .as_str()
+        .context("无法读取 Codex 默认权限")?;
+    server
+        .request(4, "thread/unsubscribe", json!({"threadId":id}))
+        .await?;
+    ensure!(
+        !defaults["approvalPolicy"].is_null(),
+        "无法确认 Codex 审批策略"
+    );
+    params["approvalPolicy"] = defaults["approvalPolicy"].clone();
+    params["approvalsReviewer"] = defaults["approvalsReviewer"].clone();
+    if let Some(profile) = defaults["activePermissionProfile"]["id"].as_str() {
+        params["permissions"] = json!(profile);
+    } else {
+        params["sandbox"] = json!(match defaults["sandbox"]["type"].as_str() {
+            Some("readOnly") => "read-only",
+            Some("workspaceWrite") => "workspace-write",
+            Some("dangerFullAccess") => "danger-full-access",
+            _ => bail!("无法确认 Codex 沙箱配置，请手动选择权限"),
+        });
+    }
+    Ok(())
 }
 
 pub(super) async fn run(
@@ -123,6 +173,7 @@ pub(super) async fn run(
     if let Some(reference) = resume {
         method = "thread/resume";
         params["threadId"] = json!(reference);
+        params["excludeTurns"] = json!(true);
     }
     let (server, thread) = timeout(Duration::from_secs(30), async {
         let mut server = AppServer::start(
@@ -131,7 +182,37 @@ pub(super) async fn run(
             model_source.as_ref().and_then(|s| s.profile.as_deref()),
         )
         .await?;
+        let expected = params["threadId"].clone();
+        if !expected.is_null() && settings.permission_mode.as_deref() == Some("native") {
+            native_permissions(&mut server, &mut params).await?;
+        }
+        let reviewer = params["approvalsReviewer"].clone();
+        let policy = params["approvalPolicy"].clone();
+        let sandbox = match params["sandbox"].as_str() {
+            Some("read-only") => Some("readOnly"),
+            Some("workspace-write") => Some("workspaceWrite"),
+            Some("danger-full-access") => Some("dangerFullAccess"),
+            _ => None,
+        };
+        let profile = params["permissions"].clone();
         let result = server.request(2, method, params).await?;
+        ensure!(
+            (profile.is_null() || result["activePermissionProfile"]["id"] == profile)
+                && (policy.is_null()
+                    || result["approvalPolicy"].is_null()
+                    || result["approvalPolicy"] == policy)
+                && sandbox.is_none_or(
+                    |kind| result["sandbox"].is_null() || result["sandbox"]["type"] == kind
+                ),
+            "Codex 返回的权限与选择不符，未发送消息"
+        );
+        if !reviewer.is_null() {
+            ensure!(
+                result["approvalsReviewer"] == reviewer
+                    || (reviewer == "user" && result["approvalsReviewer"].is_null()),
+                "Codex 未确认所选审批方式，请升级 Codex 或更改权限"
+            );
+        }
         if let Some(source) = &model_source
             && let Some(actual) = result["modelProvider"]
                 .as_str()
@@ -146,6 +227,40 @@ pub(super) async fn run(
             .as_str()
             .context("invalid thread id")?
             .to_owned();
+        ensure!(
+            expected.is_null() || expected == thread,
+            "Codex 返回了其他会话"
+        );
+        if sink.importing {
+            let turns = result["thread"]["turns"]
+                .as_array()
+                .filter(|t| !t.is_empty());
+            if let Some(turns) = turns {
+                sink.emit(Output::Transcript(super::native::codex_messages(turns)))
+                    .await?;
+            } else {
+                let mut cursor = Value::Null;
+                loop {
+                    let page = server
+                        .request(
+                            3,
+                            "thread/turns/list",
+                            json!({
+                                "threadId":thread,"cursor":cursor,"limit":8,"deferImages":true,
+                                "sortDirection":"asc","itemsView":"full"
+                            }),
+                        )
+                        .await?;
+                    let turns = page["data"].as_array().context("无法读取 Codex 历史对话")?;
+                    sink.emit(Output::Transcript(super::native::codex_messages(turns)))
+                        .await?;
+                    if page["nextCursor"].is_null() || page["nextCursor"] == cursor {
+                        break;
+                    }
+                    cursor = page["nextCursor"].clone();
+                }
+            }
+        }
         Ok::<_, anyhow::Error>((server, thread))
     })
     .await
@@ -157,7 +272,7 @@ pub(super) async fn run(
         mut stdout,
         mut buf,
     } = server;
-    sink.emit(Output::Ready(thread.clone())).await?;
+    sink.ready(&thread).await?;
     let mut turn = None::<String>;
     let mut interrupt = false;
     let mut requests = HashMap::<String, (Value, bool)>::new();

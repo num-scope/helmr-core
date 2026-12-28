@@ -26,7 +26,53 @@ pub(super) async fn skills(path: PathBuf, cwd: &std::path::Path) -> Result<Value
         .context("missing Grok skills")
 }
 
-async fn read(server: &mut AppServer, sink: &Sink) -> Result<Value> {
+pub(super) async fn sessions(
+    path: PathBuf,
+    cwd: &std::path::Path,
+    filter: Option<&str>,
+    cursor: Option<String>,
+) -> Result<(Vec<Value>, Value)> {
+    let mut server = AppServer::launch(Command::new(path).current_dir(cwd).args([
+        "agent",
+        "--no-leader",
+        "stdio",
+    ]))?;
+    let hello = request(
+        &mut server,
+        None,
+        1,
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{}}),
+    )
+    .await?;
+    ensure!(
+        hello["agentCapabilities"]["loadSession"] == true
+            && hello["agentCapabilities"]["sessionCapabilities"]["list"].is_object(),
+        "Grok 未提供历史会话列表"
+    );
+    let mut result = request(
+        &mut server,
+        None,
+        2,
+        "session/list",
+        json!({"cursor":cursor,"cwd":filter}),
+    )
+    .await?;
+    let rows = result["sessions"]
+        .as_array_mut()
+        .context("Grok 未返回会话列表")?;
+    for row in rows.iter_mut() {
+        if let Some(date) = row["updatedAt"].as_str()
+            && let Ok(time) =
+                time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339)
+        {
+            row["updated"] = json!(time.unix_timestamp_nanos() / 1_000_000);
+        }
+    }
+    Ok((std::mem::take(rows), result["nextCursor"].take()))
+}
+
+async fn read(server: &mut AppServer, sink: Option<&Sink>) -> Result<Value> {
     let line = bounded_frame(&mut server.stdout, &mut server.buf, 28 * 1024 * 1024)
         .await
         .context("Grok 连接已断开")?;
@@ -34,6 +80,7 @@ async fn read(server: &mut AppServer, sink: &Sink) -> Result<Value> {
     // The first list can arrive before the session/new response, and before any turn.
     let update = &msg["params"]["update"];
     if msg["method"] == "session/update"
+        && let Some(sink) = sink
         && update["sessionUpdate"] == "available_commands_update"
         && let Some(list) = update["availableCommands"].as_array()
     {
@@ -49,7 +96,7 @@ async fn read(server: &mut AppServer, sink: &Sink) -> Result<Value> {
 
 async fn request(
     server: &mut AppServer,
-    sink: &Sink,
+    sink: Option<&Sink>,
     n: u64,
     method: &str,
     params: Value,
@@ -59,8 +106,33 @@ async fn request(
         json!({"jsonrpc":"2.0","id":n,"method":method,"params":params}),
     )
     .await?;
+    let mut transcript = Vec::<(Kind, String)>::new();
     loop {
         let mut msg = read(server, sink).await?;
+        if method == "session/load"
+            && sink.is_some_and(|s| s.importing)
+            && msg["method"] == "session/update"
+            && msg["params"]["sessionId"] == params["sessionId"]
+        {
+            let update = &msg["params"]["update"];
+            let kind = match update["sessionUpdate"].as_str() {
+                Some("user_message_chunk") => Some(Kind::User),
+                Some("agent_message_chunk") => Some(Kind::Assistant),
+                _ => None,
+            };
+            if let Some(kind) = kind
+                && update["content"]["type"] == "text"
+                && let Some(text) = update["content"]["text"].as_str()
+            {
+                if let Some((_, last)) = transcript.last_mut().filter(|(k, _)| *k == kind) {
+                    if last.len() < MAX_TEXT {
+                        last.push_str(&limited(text, MAX_TEXT - last.len()));
+                    }
+                } else {
+                    transcript.push((kind, limited(text, MAX_TEXT)));
+                }
+            }
+        }
         if msg.get("method").is_some() {
             if msg.get("id").is_some() {
                 unsupported(server, &msg).await?;
@@ -71,6 +143,11 @@ async fn request(
             msg["id"] == n && msg.get("error").is_none(),
             "Grok 无法完成 {method}，请检查本机登录状态及模型配置"
         );
+        if let Some(sink) = sink
+            && !transcript.is_empty()
+        {
+            sink.emit(Output::Transcript(transcript)).await?;
+        }
         return Ok(msg["result"].take());
     }
 }
@@ -252,9 +329,12 @@ pub(super) async fn run(
     cmd.arg("stdio");
     let mut server = AppServer::launch(&mut cmd)?;
     let session=timeout(Duration::from_secs(30),async{
-        let hello=request(&mut server,sink,1,"initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"helmr","version":env!("CARGO_PKG_VERSION")}})).await?;
+        let hello=request(&mut server,Some(sink),1,"initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"helmr","version":env!("CARGO_PKG_VERSION")}})).await?;
         ensure!(hello["protocolVersion"]==1,"Grok ACP 版本不兼容");
-        let mut params=json!({"cwd":summary.cwd,"mcpServers":[],"_meta":{"yoloMode":approve,"autoMode":auto}});
+        let mut params=json!({"cwd":summary.cwd,"mcpServers":[]});
+        if summary.settings.permission_mode.as_deref() != Some("native") {
+            params["_meta"]=json!({"yoloMode":approve,"autoMode":auto});
+        }
         let method=if let Some(s)=&resume{
             params["sessionId"]=json!(s);
             "session/load"
@@ -262,7 +342,7 @@ pub(super) async fn run(
             if let Some(rules)=instructions{params["_meta"]["rules"]=json!(rules);}
             "session/new"
         };
-        let state=request(&mut server,sink,2,method,params).await?;
+        let state=request(&mut server,Some(sink),2,method,params).await?;
         let selected=state["models"]["currentModelId"].as_str().or_else(||{
             state["configOptions"].as_array()?.iter().find(|o|o["id"]=="model")?["currentValue"].as_str()
         });
@@ -273,7 +353,7 @@ pub(super) async fn run(
         let session=resume.or_else(||state["sessionId"].as_str().map(String::from)).context("Grok 未返回会话 ID")?;
         Ok::<_,anyhow::Error>(session)
     }).await.context("Grok 启动超时")??;
-    sink.emit(Output::Ready(session.clone())).await?;
+    sink.ready(&session).await?;
     let mut turn = None::<Turn>;
     let mut n = 2u64;
     loop {
@@ -289,7 +369,7 @@ pub(super) async fn run(
                             let Some(value)=value else {continue};
                             n+=1;
                             let params=json!({"sessionId":session,"configId":name,"value":{"value":value}});
-                            let result=timeout(Duration::from_secs(30),request(&mut server,sink,n,"session/set_config_option",params)).await.context("Grok 应用配置超时")??;
+                            let result=timeout(Duration::from_secs(30),request(&mut server,Some(sink),n,"session/set_config_option",params)).await.context("Grok 应用配置超时")??;
                             ensure!(result["configOptions"].as_array().is_some_and(|list|list.iter().any(|v|v["id"]==name && v["currentValue"]==*value)),"Grok 未确认所选模型或思考强度，未发送消息");
                         }
                         key=target;
@@ -318,7 +398,7 @@ pub(super) async fn run(
                 }
                 continue;
             }
-            msg=read(&mut server,sink)=>msg?,
+            msg=read(&mut server,Some(sink))=>msg?,
         };
         if let Some(method) = msg["method"].as_str() {
             let params = &msg["params"];

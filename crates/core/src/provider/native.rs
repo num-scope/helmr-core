@@ -1,0 +1,226 @@
+//! Discover native conversations by checkout. Opening one requires a handle issued by the daemon.
+use super::{AppServer, grok, limited, pi};
+use anyhow::{Context, Result, bail, ensure};
+use helmr_protocol::{Command, Kind, MAX_TEXT};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tokio::sync::Semaphore;
+
+static SLOTS: Semaphore = Semaphore::const_new(4);
+
+#[derive(Clone)]
+pub(crate) struct Origin {
+    pub provider: String,
+    pub reference: String,
+    pub cwd: String,
+    pub title: String,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct History(Arc<Mutex<VecDeque<(String, Origin)>>>);
+
+impl History {
+    pub fn lookup(&self, key: &str) -> Option<Origin> {
+        self.0
+            .lock()
+            .ok()?
+            .iter()
+            .rev()
+            .find(|(h, _)| h == key)
+            .map(|(_, row)| row.clone())
+    }
+
+    pub async fn read(&self, cmd: Command) -> Result<Value> {
+        let _permit = SLOTS.acquire().await?;
+        let home = std::env::home_dir().context("无法获取用户目录")?;
+        if let Command::Preview { handle } = cmd {
+            let row = self
+                .lookup(&handle)
+                .context("列表已过期，请重新打开 /resume")?;
+            ensure!(row.provider == "codex", "该智能体不提供独立预览");
+            let path = crate::executable("codex", false).context("找不到 Codex")?;
+            let mut server = AppServer::start(path, &home, None).await?;
+            let mut page = server
+                .request(
+                    2,
+                    "thread/turns/list",
+                    json!({
+                        "threadId": row.reference, "limit": 3, "sortDirection": "desc",
+                        "itemsView": "full", "deferImages": true
+                    }),
+                )
+                .await?;
+            let turns = page["data"].as_array_mut().context("无法预览对话")?;
+            turns.reverse();
+            let mut messages = codex_messages(turns);
+            messages.drain(..messages.len().saturating_sub(8));
+            for (_, text) in &mut messages {
+                *text = limited(text, 4096);
+            }
+            return Ok(json!({"messages":messages}));
+        }
+        let Command::Threads {
+            provider,
+            folders,
+            cursor,
+            ..
+        } = cmd
+        else {
+            bail!("无效请求")
+        };
+        ensure!(
+            folders.len() <= 512 && cursor.as_ref().is_none_or(|s| s.len() <= 4096),
+            "无效参数"
+        );
+        let all = folders.is_empty();
+        let filter = (folders.len() == 1).then(|| folders[0].clone());
+        let mut paths = HashMap::new();
+        for folder in folders {
+            let path = PathBuf::from(&folder);
+            if path.is_absolute() && folder.len() <= 4096 && path.is_dir() {
+                if let Ok(canonical) = path.canonicalize() {
+                    paths.entry(canonical).or_insert_with(|| folder.clone());
+                }
+                paths.insert(path, folder);
+            }
+        }
+        ensure!(all || !paths.is_empty(), "项目目录不可用");
+        let path = crate::executable(&provider, false).context("找不到智能体")?;
+        // Start discovery outside project trees so listing never runs a project's startup hooks.
+        let (rows, next) = match provider.as_str() {
+            "codex" => {
+                let mut server = AppServer::start(path, &home, None).await?;
+                let dirs = paths.keys().collect::<Vec<_>>();
+                let mut page = server
+                    .request(
+                        2,
+                        "thread/list",
+                        json!({
+                            "cwd": (!all).then_some(dirs), "cursor": cursor, "limit": 100,
+                            "sortKey": "updated_at", "archived": false, "modelProviders": []
+                        }),
+                    )
+                    .await?;
+                let data = page["data"]
+                    .as_array_mut()
+                    .context("Codex 未返回对话列表")?;
+                for row in data.iter_mut() {
+                    row["title"] = row["name"].take();
+                    row["updated"] =
+                        json!(row["updatedAt"].as_u64().unwrap_or(0).saturating_mul(1000));
+                }
+                (std::mem::take(data), page["nextCursor"].take())
+            }
+            "pi" => {
+                let dirs = paths.keys().cloned().collect::<HashSet<_>>();
+                tokio::task::spawn_blocking(move || pi::sessions(&dirs, cursor.as_deref()))
+                    .await??
+            }
+            "grok" => grok::sessions(path, &home, filter.as_deref(), cursor).await?,
+            _ => bail!("该智能体没有可恢复的历史记录"),
+        };
+
+        let mut items = Vec::new();
+        let mut store = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("读取历史记录失败"))?;
+        for row in rows.iter().take(256) {
+            let Some(reference) = row["id"].as_str().or_else(|| row["sessionId"].as_str()) else {
+                continue;
+            };
+            let Some(dir) = row["cwd"]
+                .as_str()
+                .filter(|d| d.len() <= 4096 && Path::new(d).is_absolute())
+            else {
+                continue;
+            };
+            let Some(folder) = paths
+                .get(Path::new(dir))
+                .map(String::as_str)
+                .or(all.then_some(dir))
+            else {
+                continue;
+            };
+            if reference.is_empty() || reference.len() > 4096 {
+                continue;
+            }
+            let preview = row["preview"].as_str().unwrap_or_default();
+            let title = row["title"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(preview);
+            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            let title = if title.is_empty() {
+                "未命名对话".into()
+            } else {
+                title.chars().take(120).collect()
+            };
+            if store.len() >= 4096 {
+                store.pop_front();
+            }
+            let handle = crate::id();
+            let id = if provider == "pi" {
+                Path::new(reference)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+            } else {
+                reference
+            };
+            items.push(json!({
+                "handle": handle, "title": title, "cwd": folder, "id": id,
+                "preview": preview.chars().take(350).collect::<String>(),
+                "updated_at": row["updated"].as_u64().unwrap_or(0)
+            }));
+            store.push_back((
+                handle,
+                Origin {
+                    provider: provider.clone(),
+                    reference: reference.into(),
+                    cwd: folder.into(),
+                    title,
+                },
+            ));
+        }
+        Ok(json!({"items":items,"cursor":next}))
+    }
+}
+// Never render private reasoning, tool payloads or base64 attachments as chat messages.
+pub(super) fn codex_messages(turns: &[Value]) -> Vec<(Kind, String)> {
+    let mut messages = Vec::new();
+    for item in turns
+        .iter()
+        .filter_map(|turn| turn["items"].as_array())
+        .flatten()
+    {
+        let (kind, text) = match item["type"].as_str() {
+            Some("userMessage") => {
+                let blocks = item["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| match b["type"].as_str() {
+                        Some("text") => b["text"].as_str(),
+                        Some("image" | "localImage") => Some("[图片]"),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                (Kind::User, blocks.join("\n"))
+            }
+            Some("agentMessage") => (
+                Kind::Assistant,
+                item["text"].as_str().unwrap_or_default().into(),
+            ),
+            _ => continue,
+        };
+        if !text.trim().is_empty() {
+            messages.push((kind, limited(&text, MAX_TEXT)));
+        }
+    }
+    messages
+}

@@ -56,6 +56,7 @@ pub struct Engine {
     registry: helmr_protocol::workspace::Registry,
     dir: PathBuf,
     sessions: HashMap<String, Journal>,
+    history: provider::native::History,
     operations: HashMap<String, Operation>,
     clients: HashMap<String, Client>,
     runtimes: HashMap<String, Runtime>,
@@ -89,6 +90,7 @@ impl Engine {
         let mut sessions = Journal::load(&dir, &mut operations)?;
         for j in sessions.values_mut() {
             j.info.capabilities = provider::capabilities(&j.info.summary.provider);
+            j.info.capabilities.resume &= j.thread.is_some();
             if !matches!(j.info.summary.status, Status::Closed | Status::Failed) {
                 j.finish(
                     "failed",
@@ -110,6 +112,7 @@ impl Engine {
             fake,
             operations,
             sessions,
+            history: Default::default(),
             clients: HashMap::new(),
             links: HashMap::new(),
             runtimes: HashMap::new(),
@@ -161,6 +164,34 @@ impl Engine {
                 }
                 EngineMsg::Request(key, request) => {
                     if !self.clients.contains_key(&key) {
+                        continue;
+                    }
+                    if matches!(
+                        request.command,
+                        Command::Threads { .. } | Command::Preview { .. }
+                    ) {
+                        let out = self.clients[&key].out.clone();
+                        let history = self.history.clone();
+                        tokio::spawn(async move {
+                            let page = tokio::time::timeout(
+                                std::time::Duration::from_secs(20),
+                                history.read(request.command),
+                            )
+                            .await;
+                            let result = match page {
+                                Ok(Ok(page)) => Ok(page),
+                                Ok(Err(e)) => Err(failure("unavailable", &e.to_string())),
+                                Err(_) => Err(failure("timeout", "读取智能体历史超时")),
+                            };
+                            let mut bytes = response(request.id.clone(), result);
+                            if bytes.len() > MAX_FRAME {
+                                bytes = response(
+                                    request.id,
+                                    Err(failure("oversize", "历史对话列表过大")),
+                                );
+                            }
+                            let _ = out.send(bytes).await;
+                        });
                         continue;
                     }
                     if let Command::Complete { cwd, source } = request.command {
@@ -302,7 +333,7 @@ impl Engine {
                     providers.push(json!({"id":"fake","name":"Fake","available":true,"capabilities":provider::capabilities("fake")}));
                 }
                 Ok(
-                    json!({"providers":providers,"completions":true,"codex_commands":true}),
+                    json!({"providers":providers,"completions":true,"codex_commands":true,"native_history":true}),
                 )
             }
             Command::Operation { op_id } => Ok(self.operations.get(&op_id).map_or(
@@ -406,8 +437,45 @@ impl Engine {
             .map(str::to_owned)
             .unwrap_or_else(id);
         let mut start = false;
+        let mut importing = false;
         let mut executable = None;
         let mut input = None;
+        let mut origin = None;
+        let cmd = if let Command::OpenThread {
+            handle,
+            op_id,
+            model,
+            model_source,
+            permission_mode,
+        } = cmd
+        {
+            let Some(row) = self.history.lookup(&handle) else {
+                return Ok(Err(invalid("历史对话列表已过期，请重新打开 /resume")));
+            };
+            if let Some(j) = self.sessions.values().find(|j| {
+                j.info.summary.status != Status::Closed
+                    && j.info.summary.provider == row.provider
+                    && j.thread.as_ref() == Some(&row.reference)
+            }) {
+                return Ok(Ok(json!(j.info)));
+            }
+            origin = Some((row.reference, row.title));
+            Command::Create {
+                op_id,
+                provider: row.provider,
+                cwd: row.cwd,
+                model,
+                model_source,
+                settings: permission_mode.map(|mode| helmr_protocol::RunSettings {
+                    permission_mode: Some(mode),
+                    ..Default::default()
+                }),
+                instructions: None,
+                bot: None,
+            }
+        } else {
+            cmd
+        };
         let result = if let Command::Create {
             provider,
             cwd,
@@ -532,17 +600,26 @@ impl Engine {
                 },
             );
             j.instructions = instructions;
-            j.status(Status::Idle);
+            if let Some((reference, title)) = origin {
+                importing = true;
+                j.thread = Some(reference);
+                j.info.summary.title = Some(title);
+                j.status(Status::Working);
+            } else {
+                j.status(Status::Idle);
+            }
             let result = json!(j.info);
             self.sessions.insert(key.clone(), j);
             start = true;
             result
         } else {
-            if matches!(&cmd, Command::Send { .. } | Command::Resume { .. })
-                && self
-                    .sessions
-                    .get(&key)
-                    .is_some_and(|j| self.is_removing(&j.info.summary.cwd))
+            if matches!(
+                &cmd,
+                Command::Send { .. } | Command::Resume { .. } | Command::Permission { .. }
+            ) && self
+                .sessions
+                .get(&key)
+                .is_some_and(|j| self.is_removing(&j.info.summary.cwd))
             {
                 return Ok(Err(invalid("此工作树正在执行 Git 操作")));
             }
@@ -559,6 +636,34 @@ impl Engine {
                 return Ok(Err(failure("stale_turn", "turn is no longer active")));
             }
             match cmd {
+                Command::Permission { mode, .. } => {
+                    if !matches!(status, Status::Idle | Status::Failed) {
+                        return Ok(Err(failure("not_idle", "请在本轮结束后修改权限")));
+                    }
+                    let agent = &j.info.summary.provider;
+                    let capabilities = provider::capabilities(agent);
+                    if !capabilities.permission_change
+                        || !capabilities.permission_modes.contains(&mode)
+                    {
+                        return Ok(Err(unsupported()));
+                    }
+                    if j.thread.is_none() {
+                        return Ok(Err(invalid("尚未取得智能体会话，请稍后再试")));
+                    }
+                    executable = crate::executable(agent, self.fake);
+                    if executable.is_none() {
+                        return Ok(Err(failure(
+                            "provider_unavailable",
+                            "此智能体未安装或不可执行",
+                        )));
+                    }
+                    // Rebind the same thread so native commands also see the new permissions.
+                    j.info.capabilities = capabilities;
+                    j.info.summary.settings.permission_mode = Some(mode);
+                    j.status(Status::Working);
+                    start = true;
+                    json!(j.info)
+                }
                 Command::Send {
                     turn: mut options,
                     mode,
@@ -740,6 +845,8 @@ impl Engine {
         self.commit(&key, Some(op.clone()))?;
         self.operations.insert(op.id.clone(), op);
         if start {
+            // Release the agent's single-writer lock before resuming this thread.
+            self.runtimes.remove(&key);
             let j = &self.sessions[&key];
             let s = &j.info.summary;
             let runtime = provider::spawn(
@@ -748,6 +855,7 @@ impl Engine {
                 executable,
                 j.instructions.clone(),
                 j.thread.clone(),
+                importing,
             );
             self.runtimes.insert(key.clone(), runtime);
         }
@@ -775,10 +883,54 @@ impl Engine {
                 }
                 return Ok(());
             }
-            Output::Ready(reference) => {
+            Output::Transcript(messages) => {
+                if j.info.summary.active_turn_id.is_some()
+                    || j.info.summary.status != Status::Working
+                {
+                    return Ok(());
+                }
+                let mut turn = None;
+                for (i, (kind, text)) in messages.into_iter().enumerate() {
+                    if kind == Kind::User || turn.is_none() {
+                        turn = Some(id());
+                    }
+                    j.info.summary.active_turn_id = turn.clone();
+                    j.put(id(), kind, State::Done, text, json!({}));
+                    j.info.summary.active_turn_id = None;
+                    if i % 16 == 15 {
+                        j.commit(None)?;
+                    }
+                }
+                j.commit(None)?;
+                return Ok(());
+            }
+            Output::Ready {
+                reference,
+                imported,
+            } => {
                 j.thread = Some(reference);
                 j.info.capabilities.resume = true;
-                j.status(j.info.summary.status);
+                if j.info.summary.status == Status::Working
+                    && j.info.summary.active_turn_id.is_none()
+                {
+                    j.status(Status::Idle);
+                    if !imported {
+                        return self.commit(key, None);
+                    }
+                    let snapshot = event_bytes(&Event {
+                        event: "session.snapshot".into(),
+                        data: json!(j.snapshot()),
+                    });
+                    for client in self
+                        .clients
+                        .values()
+                        .filter(|client| client.subscriptions.contains(key))
+                    {
+                        let _ = client.out.try_send(snapshot.clone());
+                    }
+                } else {
+                    j.status(j.info.summary.status);
+                }
             }
             Output::Exit(message) => {
                 j.finish("failed", Status::Failed, Some(message));

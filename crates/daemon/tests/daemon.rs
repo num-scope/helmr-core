@@ -338,6 +338,7 @@ case "$line" in *'"developerInstructions"'*'Review only'*'use rust'*) ;; *) exit
 case "$line" in *'"model":"test-model"'*) ;; *) exit 1 ;; esac
 echo '{"id":2,"result":{"thread":{"id":"thread"}}}'
 expect '"turn/start"'
+case "$line" in *'"approvalPolicy":"on-request"'*'"approvalsReviewer":"user"'*) ;; *) exit 1 ;; esac
 case "$line" in *'"effort":"high"'*'"sandboxPolicy":{"type":"workspaceWrite"}'*'"serviceTier":"priority"'*) ;; *) exit 1 ;; esac
 case "$line" in *'Review only'*|*'use rust'*) exit 1 ;; esac
 case "$line" in *'"type":"localImage"'*'Attached file:'*'hello'*) ;; *) exit 1 ;; esac
@@ -677,10 +678,23 @@ if [ "$*" = "inspect --json" ]; then
  echo '{"skills":[{"name":"audit","userInvocable":true},{"name":"hidden","userInvocable":false}]}'
  exit 0
 fi
-[ "$*" = 'agent --no-leader --model gateway --reasoning-effort high stdio' ] || exit 1
+case "$*" in
+ 'agent --no-leader --model gateway --reasoning-effort high stdio'|'agent --no-leader stdio'|'agent --no-leader --model gateway stdio') ;;
+ *) exit 1;;
+esac
 while IFS= read -r line; do
  case "$line" in
-  *initialize*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}';;
+  *initialize*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}}}';;
+  *session/list*)
+    printf '{"jsonrpc":"2.0","id":2,"result":{"sessions":[{"sessionId":"other","cwd":"/elsewhere"},{"sessionId":"saved","title":"Saved chat","cwd":"%s","updatedAt":"2025-05-01T00:00:00Z"}]}}\n' "$HELMR_HOME";;
+  *session/load*saved*)
+    case "$line" in
+     *'"autoMode":true'*'"yoloMode":false'*) ;;
+     *'"_meta"'*) exit 1;;
+    esac
+    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"previous question"}}}}'
+    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"previous answer"}}}}'
+    echo '{"jsonrpc":"2.0","id":2,"result":{"models":{"currentModelId":"gateway"}}}';;
   *session/new*)
    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"audit"},{"name":"plan"}]}}}'
    echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","configOptions":[{"id":"reasoning_effort","currentValue":"high"}],"models":{"currentModelId":"gateway"}}}';;
@@ -734,12 +748,59 @@ done
         ])
     );
     let turn = c.send(&s, "second", "pause");
+    let denied = c.request(
+        "session.permission",
+        json!({"session":s,"op_id":"busy","mode":"auto"}),
+    );
+    assert_eq!(denied["error"]["code"], "not_idle");
     c.call(
         "run.interrupt",
         json!({"op_id":"interrupt","session":s,"turn_id":turn["turn_id"]}),
     );
     assert_eq!(c.event("turn.done")["outcome"], "interrupted");
     assert_eq!(fs::read_to_string(config).unwrap(), raw);
+
+    let rows = c.call(
+        "provider.threads",
+        json!({"provider":"grok","folders":[daemon.home]}),
+    );
+    assert_eq!(rows["items"].as_array().unwrap().len(), 1);
+    assert_eq!(rows["items"][0]["title"], "Saved chat");
+    assert_eq!(c.call("core.status", json!({}))["sessions"], 1);
+    let handle = &rows["items"][0]["handle"];
+    let key = c.call(
+        "session.open_thread",
+        json!({"op_id":"pick","handle":handle,"permission_mode":"native"}),
+    )["id"]
+        .clone();
+    let mut history = c.snapshot(&key);
+    if history["info"]["status"] == "working" {
+        history = c.event("session.snapshot");
+    }
+    assert_eq!(history["items"][0]["text"], "previous question");
+    assert_eq!(history["items"][1]["text"], "previous answer");
+    assert_eq!(history["info"]["settings"]["permission_mode"], "native");
+    c.call(
+        "session.permission",
+        json!({"op_id":"switch","session":key,"mode":"auto"}),
+    );
+    loop {
+        let status = c.event("session.status");
+        if status["settings"]["permission_mode"] == "auto" && status["status"] != "working" {
+            assert_eq!(status["status"], "idle");
+            break;
+        }
+    }
+    let switched = c.snapshot(&key);
+    assert_eq!(switched["info"]["settings"]["permission_mode"], "auto");
+    assert_eq!(switched["items"], history["items"]);
+    assert_eq!(
+        c.call(
+            "session.open_thread",
+            json!({"op_id":"again","handle":handle})
+        )["id"],
+        key
+    );
 }
 
 #[test]
