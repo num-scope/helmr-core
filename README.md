@@ -25,6 +25,20 @@ helmr --host build-server sessions
 helmr resources
 ```
 
+## 独立更新
+
+```sh
+helmr version
+helmr update --check
+helmr update
+```
+
+正式版会检查更新是否与当前平台和协议兼容。本机更新保存在用户数据目录中，桌面安装包保持原样。启动时只选用比内置版本更新的兼容版本。使用 `HELMR_CORE` 指定的后台、默认源码构建和 SSH 部署的后台由用户自行维护。
+
+默认由托管进程启动 15 秒后检查，此后每 6 小时检查一次，失败时 30 分钟后重试。桌面端退出后仍可更新。在「设置 → 更新」可为本机 Core 选择自动更新、仅通知或关闭。手动检查与安装不受该模式限制，也不会自动启动已停止的后台。
+
+切换时引擎会短暂断开，原托管进程继续托管智能体。附件上传和 Git 操作会推迟切换。引擎接管后，托管进程等待常驻智能体释放且后台空闲再升级。`helmr version` 中的 `running` 和 `holder` 分别显示两者的版本。
+
 ## 进程与恢复
 
 `helmr daemon start` 启动托管进程（`holder_pid`）和会话引擎（`pid`）。前者持有智能体进程，后者管理客户端连接、日志和调度。执行 `helmr daemon restart` 可以单独重启引擎。命令等待新引擎接管，正在运行的智能体保留原进程。引擎异常退出时，托管进程会退避重试，60 秒内最多尝试 4 次。
@@ -41,7 +55,7 @@ helmr resources
 
 达到上限时，优先释放空闲最久且能恢复的进程。正在执行、等待审批或回答的会话不会被回收。没有可用容量时，新建或唤醒会话返回 `agent_limit`。
 
-完整更新托管进程或修改启动环境前，请等待任务结束、保存草稿并退出桌面端。执行 `helmr daemon stop-if-idle` 后再启动新版本。`helmr daemon stop` 会中断正在执行的任务。远程主机需要单独更新。详见 [CLI 与后台管理](https://helmr.wu-clan.cc/docs/cli/)。
+手动替换源码构建的托管进程或修改启动环境前，请等待任务结束、保存草稿并退出桌面端。执行 `helmr daemon stop-if-idle` 后再启动新版本。`helmr daemon stop` 会中断正在执行的任务。远程主机需要单独更新。详见 [CLI 与后台管理](https://helmr.wu-clan.cc/docs/cli/)。
 
 ## 数据目录
 
