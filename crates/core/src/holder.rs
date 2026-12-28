@@ -41,6 +41,8 @@ pub(crate) struct Live {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Welcome {
     pub holder_pid: u32,
+    #[serde(default)]
+    pub holder_version: String,
     pub fake: bool,
     pub live: HashMap<String, Live>,
 }
@@ -124,6 +126,7 @@ impl Holder {
         Self {
             manifest: Welcome {
                 holder_pid: std::process::id(),
+                holder_version: env!("CARGO_PKG_VERSION").into(),
                 fake,
                 live: HashMap::new(),
             },

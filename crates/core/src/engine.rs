@@ -26,7 +26,14 @@ mod lifecycle;
 mod machines;
 mod workspace;
 mod worktrees;
+pub enum Exit {
+    Stop,
+    Restart,
+    UpgradeHolder,
+}
+
 pub enum EngineMsg {
+    UpgradeHolder,
     Schedule,
     GitDone(
         String,
@@ -65,6 +72,7 @@ pub struct Engine {
     clients: HashMap<String, Client>,
     runtimes: HashMap<String, Live>,
     holder_pid: u32,
+    holder_version: String,
     limits: lifecycle::Limits,
     pending: HashMap<String, (usize, usize)>,
     flushing: bool,
@@ -128,6 +136,7 @@ impl Engine {
         }
         Ok(Self {
             holder_pid: host.holder_pid,
+            holder_version: host.holder_version,
             limits,
             pending: HashMap::new(),
             flushing: false,
@@ -150,12 +159,22 @@ impl Engine {
         })
     }
 
-    pub fn run(mut self, mut rx: mpsc::Receiver<EngineMsg>) -> Result<bool> {
-        let mut restart = false;
+    pub fn run(mut self, mut rx: mpsc::Receiver<EngineMsg>) -> Result<Exit> {
+        let mut exit = Exit::Stop;
+        let mut upgrade = false;
+        if !self.holder_version.is_empty() && self.holder_version != env!("CARGO_PKG_VERSION") {
+            // Give the updater time to verify the new engine before retiring its parent.
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let _ = tx.send(EngineMsg::UpgradeHolder).await;
+            });
+        }
         self.arm_schedule();
         self.arm_reaper();
         while let Some(msg) = rx.blocking_recv() {
             match msg {
+                EngineMsg::UpgradeHolder => upgrade = true,
                 EngineMsg::Schedule => self.due_bots()?,
                 EngineMsg::Reap => self.reap()?,
                 EngineMsg::Flush => {
@@ -246,7 +265,7 @@ impl Engine {
                         self.git(key, request.id, space, action, with_branches);
                         continue;
                     }
-                    restart = matches!(request.command, Command::Restart {});
+                    let restart = matches!(request.command, Command::Restart {});
                     let stop = restart
                         || matches!(request.command, Command::Stop {} | Command::StopIfIdle {});
                     if matches!(
@@ -258,7 +277,7 @@ impl Engine {
                     let mut after = vec![];
                     let result = self.request(&key, request.command, &mut after)?;
                     let stop = stop && result.is_ok();
-                    restart &= stop;
+
                     if let Some(client) = self.clients.get(&key) {
                         let out = &client.out;
                         if out.try_send(response(request.id, result)).is_err()
@@ -268,15 +287,23 @@ impl Engine {
                         }
                     }
                     if stop {
+                        if restart {
+                            exit = Exit::Restart;
+                        }
                         break;
                     }
                 }
                 EngineMsg::Provider(event) => self.deliver(event)?,
                 EngineMsg::Shutdown => break,
             }
+            // Never tear down a resident provider, pending approval or in-flight write.
+            if upgrade && self.runtimes.is_empty() && self.links.is_empty() && self.idle() {
+                exit = Exit::UpgradeHolder;
+                break;
+            }
         }
         self.flush()?;
-        Ok(restart)
+        Ok(exit)
     }
 
     fn commit(&mut self, key: &str, op: Option<Operation>) -> Result<()> {
@@ -308,6 +335,15 @@ impl Engine {
         Ok(())
     }
 
+    fn idle(&self) -> bool {
+        self.git_jobs == 0
+            && !self.clients.values().any(|c| c.upload.is_some())
+            && !self
+                .sessions
+                .values()
+                .any(|j| matches!(j.info.summary.status, Status::Working | Status::Blocked))
+    }
+
     fn request(&mut self, client_id: &str, cmd: Command, after: &mut Vec<Event>) -> Result<Reply> {
         if matches!(cmd, Command::Restart {})
             && (self.git_jobs != 0 || self.clients.values().any(|c| c.upload.is_some()))
@@ -317,14 +353,7 @@ impl Engine {
                 "请等待 Git 操作和附件上传结束后再重启",
             )));
         }
-        if matches!(cmd, Command::StopIfIdle {})
-            && (self.git_jobs != 0
-                || self.clients.values().any(|c| c.upload.is_some())
-                || self
-                    .sessions
-                    .values()
-                    .any(|j| matches!(j.info.summary.status, Status::Working | Status::Blocked)))
-        {
+        if matches!(cmd, Command::StopIfIdle {}) && !self.idle() {
             return Ok(Err(failure("busy", "请等待本机任务和审批结束后再更新")));
         }
         let client = self.clients.get_mut(client_id).unwrap();
@@ -364,7 +393,9 @@ impl Engine {
             Command::BotSave { bot } => self.change_bot(Some(*bot), None),
             Command::BotDelete { id, revision } => self.change_bot(None, Some((id, revision))),
             Command::Status {} => Ok(
-                json!({"pid":std::process::id(),"holder_pid":self.holder_pid,"sessions":self.sessions.len(),"running":self.runtimes.len(),
+                json!({"pid":std::process::id(),"holder_pid":self.holder_pid,
+                    "version":env!("CARGO_PKG_VERSION"),"holder_version":self.holder_version,
+                    "protocol":helmr_protocol::VERSION,"sessions":self.sessions.len(),"running":self.runtimes.len(),
                     "sleeping":self.sleeping_count(),"agent_memory_bytes":self.limits.memory_bytes,
                     "max_agents":self.limits.max_agents,"idle_seconds":self.limits.idle_seconds}),
             ),

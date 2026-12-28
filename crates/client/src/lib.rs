@@ -1,5 +1,6 @@
 //! UI-independent Helmr client for a local or SSH-hosted daemon.
 mod timeline;
+pub mod updates;
 mod upload;
 pub use timeline::Timeline;
 mod gateway;

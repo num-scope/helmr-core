@@ -4,7 +4,8 @@ mod local;
 mod ssh;
 mod supervisor;
 mod transport;
-use helmr_core::{Runtime, private_dir};
+mod update;
+use helmr_core::{Exit, Runtime, private_dir};
 use std::{
     fs,
     io::Write,
@@ -34,12 +35,19 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if command == "--release-info" {
+        println!("{}", update::info());
+        return Ok(());
+    }
     if command == "--version" {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     ensure!(
         flags.is_empty()
+            || (command == "update"
+                && flags.len() == 1
+                && matches!(flags[0].as_str(), "--check" | "--status" | "--auto"))
             || (command == "daemon"
                 && flags
                     .iter()
@@ -48,6 +56,20 @@ fn main() -> Result<()> {
     );
     let home = helmr_protocol::home().context("missing home directory")?;
     ensure!(home.is_absolute(), "HELMR_HOME must be absolute");
+    if command == "daemon"
+        && let Some(next) = update::selected(&home)
+    {
+        let mut cmd = std::process::Command::new(next);
+        cmd.args(env::args_os().skip(1));
+        update::inherit_bundle(&mut cmd)?;
+        #[cfg(unix)]
+        return Err(cmd.exec().into());
+        #[cfg(windows)]
+        {
+            ensure!(cmd.status()?.success(), "updated daemon failed to start");
+            return Ok(());
+        }
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -82,10 +104,11 @@ fn main() -> Result<()> {
         let result = runtime.block_on(serve(home));
         // The holder keeps stdin open through the complete engine shutdown.
         runtime.shutdown_background();
-        if result? {
-            std::process::exit(supervisor::RESTART);
+        match result? {
+            Exit::Restart => std::process::exit(supervisor::RESTART),
+            Exit::UpgradeHolder => std::process::exit(supervisor::UPGRADE),
+            Exit::Stop => return Ok(()),
         }
-        return Ok(());
     }
     if command == "bridge" {
         let result = runtime.block_on(transport::bridge(&home));
@@ -97,13 +120,24 @@ fn main() -> Result<()> {
     runtime.block_on(async {
         match command.as_str() {
             "daemon" => supervisor::run(&home, flags.iter().any(|f| f == "--fake")).await,
-            "status" | "restart" | "stop" | "stop-if-idle" => control(&home, &command).await,
+            "update" => {
+                let status = update::run(&home, flags.first().map_or("", String::as_str)).await?;
+                println!("{}", serde_json::to_string(&status)?);
+                Ok(())
+            }
+            "status" | "restart" | "stop" | "stop-if-idle" => {
+                let result = control(&home, &command).await?;
+                if !result.is_null() {
+                    println!("{result}");
+                }
+                Ok(())
+            }
             _ => bail!("unknown command; use --help"),
         }
     })
 }
 
-pub async fn control(home: &Path, action: &str) -> Result<()> {
+pub async fn control(home: &Path, action: &str) -> Result<serde_json::Value> {
     let socket = match helmr_client::connect_local(home).await {
         Err(e)
             if action == "stop-if-idle"
@@ -112,7 +146,7 @@ pub async fn control(home: &Path, action: &str) -> Result<()> {
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                 ) =>
         {
-            return Ok(());
+            return Ok(serde_json::Value::Null);
         }
         r => r.context("daemon not running")?,
     };
@@ -138,13 +172,12 @@ pub async fn control(home: &Path, action: &str) -> Result<()> {
         })
         .await
         .context("engine did not reconnect to the original holder")?;
-        println!("{ready}");
+        Ok(ready)
     } else {
-        println!("{reply}");
+        Ok(reply)
     }
-    Ok(())
 }
-async fn serve(home: PathBuf) -> Result<bool> {
+async fn serve(home: PathBuf) -> Result<Exit> {
     ensure!(home.is_absolute(), "core home must be absolute");
     private_dir(&home)?;
     let mut options = helmr_protocol::private_file();
@@ -206,7 +239,7 @@ async fn serve(home: PathBuf) -> Result<bool> {
     result
 }
 
-async fn shutdown(tx: &Runtime, task: tokio::task::JoinHandle<Result<bool>>) -> Result<bool> {
+async fn shutdown(tx: &Runtime, task: tokio::task::JoinHandle<Result<Exit>>) -> Result<Exit> {
     tx.shutdown().await;
     task.await?
 }

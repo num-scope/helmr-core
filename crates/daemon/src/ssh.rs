@@ -14,7 +14,12 @@ use tokio::{
     time::timeout,
 };
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+fn bundle_version() -> String {
+    std::env::var("HELMR_BUNDLED_VERSION")
+        .ok()
+        .filter(|v| semver::Version::parse(v).is_ok())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into())
+}
 const SCRIPT: &str = include_str!("remote.sh");
 
 /// Issued only after the target has reported that it needs a core. The host
@@ -29,12 +34,17 @@ pub struct InstallRequest {
 impl InstallRequest {
     fn approval(&self) -> String {
         format!(
-            "{}:{VERSION}:{}:{}",
-            self.host, self.target, self.incompatible
+            "{}:{}:{}:{}",
+            self.host,
+            bundle_version(),
+            self.target,
+            self.incompatible
         )
     }
     fn binary(&self) -> io::Result<File> {
-        let exe = std::env::current_exe()?;
+        let exe = std::env::var_os("HELMR_BUNDLED_CORE")
+            .map(PathBuf::from)
+            .unwrap_or(std::env::current_exe()?);
         let parent = exe
             .parent()
             .ok_or_else(|| io::Error::other("找不到应用目录"))?;
@@ -101,7 +111,7 @@ fn command(host: &str, args: &str) -> io::Result<Command> {
         "--",
         host,
     ])
-    .arg(format!("sh -c '{script}' helmr {VERSION}{args}"))
+    .arg(format!("sh -c '{script}' helmr {}{args}", bundle_version()))
     .kill_on_drop(true)
     .stderr(Stdio::null());
     Ok(cmd)
@@ -225,7 +235,7 @@ pub async fn tunnel(
         Ok(Remote::Ready(stream)) => stream,
         Ok(Remote::NeedsInstall(request)) => {
             let info = json!({"approval": request.approval(), "platform":request.platform,
-                "incompatible":request.incompatible,"directory":format!("~/.local/share/helmr/core/{VERSION}")});
+                "incompatible":request.incompatible,"directory":format!("~/.local/share/helmr/core/{}", bundle_version())});
             writer.write_all(&response(id, Ok(info))).await?;
             return Ok(());
         }

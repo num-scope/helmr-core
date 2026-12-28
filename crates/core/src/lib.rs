@@ -2,6 +2,7 @@
 pub use helmr_protocol as protocol;
 mod codex_config;
 mod engine;
+pub use engine::Exit;
 pub mod git;
 mod grok_config;
 pub mod holder;
@@ -108,7 +109,7 @@ fn executable(agent: &str, fake: bool) -> Option<PathBuf> {
 pub struct Runtime(mpsc::Sender<EngineMsg>);
 
 impl Runtime {
-    pub async fn open(dir: PathBuf) -> Result<(Self, impl FnOnce() -> Result<bool> + Send)> {
+    pub async fn open(dir: PathBuf) -> Result<(Self, impl FnOnce() -> Result<Exit> + Send)> {
         let (tx, rx) = mpsc::channel(256);
         let welcome = holder::attach(tx.clone()).await?;
         let worker = tx.clone();

@@ -14,6 +14,8 @@ const HELP: &str = r#"Usage: helmr [--host SSH_ALIAS] COMMAND
 
   helmr                         Open the bundled desktop app, or show help
   helmr daemon start|status|restart|stop-if-idle|stop
+  helmr version                 Show installed and running Core versions and protocol
+  helmr update [--check]        Update the local Core or only check for a release
   helmr --help | --version
 
 Local and SSH commands:
@@ -68,11 +70,11 @@ fn desktop() -> Result<()> {
     Ok(())
 }
 
-fn control(action: &str) -> Result<()> {
+fn control(args: &[&str]) -> Result<()> {
     let bin =
         helmr_client::core_path().context("missing Helmr backend, reinstall or rebuild Helmr")?;
     let status = Process::new(bin)
-        .arg(action)
+        .args(args)
         .status()
         .context("unable to run the Helmr backend")?;
     if !status.success() {
@@ -179,6 +181,10 @@ fn main() -> Result<()> {
         other => ("", other),
     };
     let cmd = match args {
+        ["version" | "update", ..] if !host.is_empty() => bail!("updates are local only"),
+        ["version"] => return control(&["update", "--status"]),
+        ["update"] | ["update", "--check"] => return control(args),
+        ["update", ..] => bail!("Usage: helmr update [--check]"),
         ["daemon", ..] if !host.is_empty() => bail!("daemon commands are local only"),
         ["daemon"] | ["daemon", "-h" | "--help" | "help"] => {
             print!("{DAEMON_HELP}");
@@ -190,10 +196,10 @@ fn main() -> Result<()> {
             "daemon",
             action @ ("status" | "restart" | "stop" | "stop-if-idle"),
         ] => {
-            return control(action);
+            return control(&[action]);
         }
         ["daemon", ..] => bail!("{DAEMON_HELP}"),
-        ["status"] if host.is_empty() => return control("status"),
+        ["status"] if host.is_empty() => return control(&["status"]),
         _ => command(args)?,
     };
     let mut pending = Some(cmd);
