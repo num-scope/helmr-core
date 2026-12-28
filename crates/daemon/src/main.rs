@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 mod ipc;
 mod local;
 mod ssh;
+mod supervisor;
 mod transport;
 use helmr_core::{Runtime, private_dir};
 use std::{
@@ -29,7 +30,7 @@ fn main() -> Result<()> {
     let flags = args.collect::<Vec<_>>();
     if matches!(command.as_str(), "" | "--help" | "-h") {
         println!(
-            "helmr-core daemon [--detach] [--fake]\nhelmr-core status | stop | stop-if-idle | bridge\nHELMR_HOME overrides the per-user data directory"
+            "helmr-core daemon [--detach] [--fake]\nhelmr-core status | restart | stop | stop-if-idle | bridge\nHELMR_HOME overrides the per-user data directory"
         );
         return Ok(());
     }
@@ -77,6 +78,15 @@ fn main() -> Result<()> {
         }
         bail!("daemon startup timeout");
     }
+    if command == "__engine" {
+        let result = runtime.block_on(serve(home));
+        // The holder keeps stdin open through the complete engine shutdown.
+        runtime.shutdown_background();
+        if result? {
+            std::process::exit(supervisor::RESTART);
+        }
+        return Ok(());
+    }
     if command == "bridge" {
         let result = runtime.block_on(transport::bridge(&home));
         // Tokio stdin can still be blocked in a read after the daemon closes
@@ -86,8 +96,8 @@ fn main() -> Result<()> {
     }
     runtime.block_on(async {
         match command.as_str() {
-            "daemon" => serve(home, flags.iter().any(|f| f == "--fake")).await,
-            "status" | "stop" | "stop-if-idle" => control(&home, &command).await,
+            "daemon" => supervisor::run(&home, flags.iter().any(|f| f == "--fake")).await,
+            "status" | "restart" | "stop" | "stop-if-idle" => control(&home, &command).await,
             _ => bail!("unknown command; use --help"),
         }
     })
@@ -107,9 +117,34 @@ pub async fn control(home: &Path, action: &str) -> Result<()> {
         r => r.context("daemon not running")?,
     };
     let token = fs::read_to_string(home.join("core.token"))?;
-    timeout(Duration::from_secs(5), ipc::control(socket, token, action)).await?
+    let reply = timeout(
+        Duration::from_secs(5),
+        ipc::control(socket, token.clone(), action),
+    )
+    .await??;
+    if action == "restart" {
+        // A successful restart means callers can immediately issue the next command.
+        let ready = timeout(Duration::from_secs(15), async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if let Ok(socket) = helmr_client::connect_local(home).await
+                    && let Ok(status) = ipc::control(socket, token.clone(), "status").await
+                    && status["pid"] != reply["pid"]
+                    && status["holder_pid"] == reply["holder_pid"]
+                {
+                    break status;
+                }
+            }
+        })
+        .await
+        .context("engine did not reconnect to the original holder")?;
+        println!("{ready}");
+    } else {
+        println!("{reply}");
+    }
+    Ok(())
 }
-pub async fn serve(home: PathBuf, fake: bool) -> Result<()> {
+async fn serve(home: PathBuf) -> Result<bool> {
     ensure!(home.is_absolute(), "core home must be absolute");
     private_dir(&home)?;
     let mut options = helmr_protocol::private_file();
@@ -143,7 +178,7 @@ pub async fn serve(home: PathBuf, fake: bool) -> Result<()> {
             .write_all(token.as_bytes())?;
         token
     };
-    let (runtime, engine) = Runtime::open(dir, fake)?;
+    let (runtime, engine) = Runtime::open(dir).await?;
     let mut listener = local::Listener::bind(&home)?;
     let signal = local::shutdown_signal();
     tokio::pin!(signal);
@@ -171,7 +206,7 @@ pub async fn serve(home: PathBuf, fake: bool) -> Result<()> {
     result
 }
 
-async fn shutdown(tx: &Runtime, task: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
+async fn shutdown(tx: &Runtime, task: tokio::task::JoinHandle<Result<bool>>) -> Result<bool> {
     tx.shutdown().await;
     task.await?
 }

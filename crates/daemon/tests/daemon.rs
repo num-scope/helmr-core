@@ -26,12 +26,16 @@ impl Daemon {
     }
 
     fn start(&mut self) {
+        self.start_with(&[]);
+    }
+    fn start_with(&mut self, vars: &[(&str, &str)]) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_helmr-core"))
             .env("HELMR_HOME", &self.home)
             .env("CODEX_HOME", &self.home)
             .env("PI_CODING_AGENT_DIR", &self.home)
             .env("GROK_HOME", &self.home)
             .env("PATH", &self.home)
+            .envs(vars.iter().copied())
             .args(["daemon", "--fake"])
             .spawn()
             .unwrap();
@@ -872,4 +876,102 @@ fn workspace_is_versioned_shared_and_durable() {
         .unwrap();
     assert!(output.status.success());
     d.stop();
+}
+
+#[test]
+fn hosted_codex_survives_engine_loss_then_sleeps_and_resumes() {
+    let mut daemon = Daemon::new();
+    let exe = daemon.home.join("codex");
+    fs::write(daemon.home.join("config.toml"), "model = \"test-model\"\n").unwrap();
+    fs::write(&exe,r#"#!/bin/sh
+set -eu
+read -r _
+echo '{"id":1,"result":{}}'
+read -r _
+read -r line
+case "$line" in
+    *thread/start*) [ ! -f launched ]; touch_marker=yes; echo started > launched ;;
+    *thread/resume*) [ -f launched ] ;;
+    *) exit 1 ;;
+esac
+echo '{"id":2,"result":{"thread":{"id":"test"}}}'
+read -r _
+echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
+if [ -n "${touch_marker:-}" ]; then
+    echo '{"method":"item/commandExecution/requestApproval","id":"ask","params":{"threadId":"test","turnId":"turn","itemId":"cmd","command":"echo hello"}}'
+    read -r answer
+    case "$answer" in *decline*) ;; *) exit 1 ;; esac
+fi
+i=0
+while [ "$i" -lt 48 ]; do
+    echo '{"method":"item/agentMessage/delta","params":{"threadId":"test","turnId":"turn","itemId":"response","delta":"x"}}'
+    i=$((i+1))
+done
+echo '{"method":"turn/completed","params":{"threadId":"test","turn":{"id":"turn","status":"completed"}}}'
+read -r _
+"#).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    daemon.start_with(&[("HELMR_IDLE_SECONDS", "1"), ("HELMR_MAX_AGENTS", "1")]);
+    let mut c = daemon.connect();
+    let session = c.call(
+        "session.create",
+        json!({"op_id":"c","provider":"codex","cwd":daemon.home}),
+    )["id"]
+        .clone();
+    c.snapshot(&session);
+    let turn = c.send(&session, "first", "test");
+    while c.event("session.status")["status"] != "blocked" {}
+    let status = c.call("core.status", json!({}));
+    let pid = c.call("core.resources", json!({}))["agents"][0]["pid"]
+        .as_u64()
+        .unwrap();
+    let engine = i32::try_from(status["pid"].as_u64().unwrap()).unwrap();
+    assert!(engine > 1);
+    assert_eq!(status["holder_pid"], daemon.child.as_ref().unwrap().id());
+    // Only kill the engine of this test's private HELMR_HOME.
+    assert_eq!(unsafe { libc::kill(engine, libc::SIGKILL) }, 0);
+    let _ = c.reader.read_line(&mut String::new());
+    drop(c);
+    for _ in 0..400 {
+        if UnixStream::connect(daemon.home.join("core.sock")).is_ok() {
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    let mut c = daemon.connect();
+    let snap = c.snapshot(&session);
+    assert_eq!(snap["info"]["status"], "blocked");
+    assert_eq!(c.call("core.resources", json!({}))["agents"][0]["pid"], pid);
+    let busy = c.request(
+        "session.create",
+        json!({"op_id":"other","provider":"fake","cwd":daemon.home}),
+    );
+    assert_eq!(busy["error"]["code"], "agent_limit");
+    let action = snap["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "approval")
+        .unwrap()["meta"]["action_id"]
+        .clone();
+    c.call("approval.answer",json!({"op_id":"decide","session":session,"turn_id":turn["turn_id"],"action_id":action,"decision":"decline"}));
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    let file = daemon
+        .home
+        .join("sessions")
+        .join(format!("{}.jsonl", session.as_str().unwrap()));
+    let log = fs::read_to_string(file).unwrap();
+    assert_eq!(log.matches("item.append_text").count(), 48);
+    assert!(log.lines().count() < 48);
+    for _ in 0..80 {
+        if c.call("core.status", json!({}))["sleeping"] == 1 {
+            break;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    assert_eq!(c.call("core.status", json!({}))["running"], 0);
+    c.send(&session, "second", "resume");
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    assert_ne!(c.call("core.resources", json!({}))["agents"][0]["pid"], pid);
+    daemon.stop();
 }

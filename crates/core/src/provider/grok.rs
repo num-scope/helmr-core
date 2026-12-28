@@ -328,6 +328,8 @@ pub(super) async fn run(
     let auto = summary.settings.permission_mode.as_deref() == Some("auto");
     cmd.arg("stdio");
     let mut server = AppServer::launch(&mut cmd)?;
+    sink.emit(Output::Process(server._child.id().context("Grok exited")?))
+        .await?;
     let session=timeout(Duration::from_secs(30),async{
         let hello=request(&mut server,Some(sink),1,"initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"helmr","version":env!("CARGO_PKG_VERSION")}})).await?;
         ensure!(hello["protocolVersion"]==1,"Grok ACP 版本不兼容");
@@ -445,7 +447,7 @@ pub(super) async fn run(
                 bail!("Grok 未正常完成请求，请检查登录和模型配置")
             };
             t.finish_text(sink, "final_answer").await?;
-            sink.emit(Output::End(status, None)).await?;
+            sink.emit(Output::End(status.into(), None)).await?;
         }
     }
 }

@@ -5,9 +5,10 @@ pub(crate) use driver::{DRIVERS, capabilities, driver};
 mod grok;
 pub(crate) mod native;
 mod pi;
-use crate::{EngineMsg, id};
+use crate::{holder::Event, id};
 use anyhow::{Context, Result, bail, ensure};
 use helmr_protocol::{Kind, MAX_TEXT, State};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
@@ -17,6 +18,7 @@ use tokio::{
     time::timeout,
 };
 
+#[derive(Serialize, Deserialize)]
 pub enum Input {
     Start(
         String,
@@ -27,7 +29,9 @@ pub enum Input {
     Answer(String, Value),
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Output {
+    Process(u32),
     Continuation,
     Commands(Vec<helmr_protocol::AgentCommand>),
     Ready { reference: String, imported: bool },
@@ -35,13 +39,11 @@ pub enum Output {
     Delta(String, Kind, String),
     Item(String, Kind, State, String, Value),
     Resolved(String),
-    End(&'static str, Option<String>),
+    End(String, Option<String>),
     Exit(String),
 }
 
 pub struct Runtime {
-    pub available: Vec<helmr_protocol::AgentCommand>,
-    pub generation: String,
     pub commands: mpsc::Sender<Input>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -56,7 +58,7 @@ struct Sink {
     importing: bool,
     session: String,
     generation: String,
-    tx: mpsc::Sender<EngineMsg>,
+    tx: mpsc::Sender<Event>,
 }
 
 impl Sink {
@@ -69,32 +71,47 @@ impl Sink {
     }
 
     async fn emit(&self, output: Output) -> Result<()> {
+        // Make each chunk independently replayable without materializing a
+        // second copy of an entire native transcript in the wire buffer.
+        if let Output::Transcript(messages) = output {
+            let mut iter = messages.into_iter().peekable();
+            while iter.peek().is_some() {
+                self.publish(Output::Transcript(iter.by_ref().take(16).collect()))
+                    .await?;
+            }
+            Ok(())
+        } else {
+            self.publish(output).await
+        }
+    }
+
+    async fn publish(&self, output: Output) -> Result<()> {
         self.tx
-            .send(EngineMsg::Provider(
-                self.session.clone(),
-                self.generation.clone(),
+            .send(Event {
+                session: self.session.clone(),
+                generation: self.generation.clone(),
+                seq: 0,
                 output,
-            ))
+            })
             .await
             .map_err(|_| anyhow::anyhow!("service stopped"))
     }
 }
 
 pub fn spawn(
-    tx: mpsc::Sender<EngineMsg>,
-    summary: &helmr_protocol::Summary,
+    tx: mpsc::Sender<Event>,
+    generation: String,
+    summary: helmr_protocol::Summary,
     executable: Option<PathBuf>,
     instructions: Option<String>,
     thread: Option<String>,
     importing: bool,
 ) -> Runtime {
-    let summary = summary.clone();
     let (commands, rx) = mpsc::channel(16);
-    let generation = id();
     let sink = Sink {
         importing,
         session: summary.id.clone(),
-        generation: generation.clone(),
+        generation,
         tx,
     };
     let task = tokio::spawn(async move {
@@ -111,12 +128,7 @@ pub fn spawn(
             let _ = sink.emit(Output::Exit(err.to_string())).await;
         }
     });
-    Runtime {
-        available: Vec::new(),
-        generation,
-        commands,
-        task,
-    }
+    Runtime { commands, task }
 }
 
 async fn fake(sink: &Sink, mut rx: mpsc::Receiver<Input>) -> Result<()> {
@@ -139,7 +151,7 @@ async fn fake(sink: &Sink, mut rx: mpsc::Receiver<Input>) -> Result<()> {
             Input::Start(text, _, _) => text,
             Input::Answer(_, _) => "Answered".to_string(),
             Input::Interrupt => {
-                sink.emit(Output::End("interrupted", None)).await?;
+                sink.emit(Output::End("interrupted".into(), None)).await?;
                 continue;
             }
         };
@@ -148,7 +160,7 @@ async fn fake(sink: &Sink, mut rx: mpsc::Receiver<Input>) -> Result<()> {
             sink.emit(Output::Delta(key.clone(), Kind::Assistant, delta))
                 .await?;
         }
-        sink.emit(Output::End("completed", None)).await?;
+        sink.emit(Output::End("completed".into(), None)).await?;
     }
     Ok(())
 }

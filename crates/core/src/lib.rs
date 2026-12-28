@@ -4,6 +4,7 @@ mod codex_config;
 mod engine;
 pub mod git;
 mod grok_config;
+pub mod holder;
 mod ipc;
 mod journal;
 mod models;
@@ -107,9 +108,12 @@ fn executable(agent: &str, fake: bool) -> Option<PathBuf> {
 pub struct Runtime(mpsc::Sender<EngineMsg>);
 
 impl Runtime {
-    pub fn open(dir: PathBuf, fake: bool) -> Result<(Self, impl FnOnce() -> Result<()> + Send)> {
+    pub async fn open(dir: PathBuf) -> Result<(Self, impl FnOnce() -> Result<bool> + Send)> {
         let (tx, rx) = mpsc::channel(256);
-        let engine = Engine::load(dir, tx.clone(), fake)?;
+        let welcome = holder::attach(tx.clone()).await?;
+        let worker = tx.clone();
+        let engine =
+            tokio::task::spawn_blocking(move || Engine::load(dir, worker, welcome)).await??;
         Ok((Self(tx), move || engine.run(rx)))
     }
 

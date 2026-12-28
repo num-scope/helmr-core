@@ -173,6 +173,10 @@ pub enum Command {
     },
     #[serde(rename = "core.status")]
     Status {},
+    #[serde(rename = "core.restart")]
+    Restart {},
+    #[serde(rename = "core.resources")]
+    Resources {},
     #[serde(rename = "core.stop")]
     Stop {},
     #[serde(rename = "core.stop_if_idle")]

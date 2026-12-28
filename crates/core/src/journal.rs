@@ -37,6 +37,12 @@ pub struct Operation {
 
 #[derive(Serialize, Deserialize)]
 struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<crate::holder::Binding>,
+    #[serde(default)]
+    stopping: bool,
+    #[serde(default)]
+    turn_started_at: Option<u64>,
     info: Session,
     thread: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,6 +52,7 @@ struct Record {
 }
 
 pub struct Journal {
+    pub binding: Option<crate::holder::Binding>,
     pub info: Session,
     pub queue: Vec<QueuedMessage>,
     pub stopping: bool,
@@ -105,6 +112,7 @@ fn read_records(
 impl Journal {
     pub fn new(dir: &Path, info: Session) -> Self {
         Self {
+            binding: None,
             path: dir.join(format!("{}.jsonl", info.summary.id)),
             info,
             queue: Vec::new(),
@@ -150,6 +158,9 @@ impl Journal {
                 if start == 0 {
                     j.instructions = record.instructions;
                 }
+                j.binding = record.binding;
+                j.stopping = record.stopping;
+                j.turn_started_at = record.turn_started_at;
                 j.info = record.info;
                 j.thread = record.thread;
                 Ok(())
@@ -252,6 +263,9 @@ impl Journal {
     // One complete line binds the receipt and all events of a write.
     pub fn commit(&mut self, operation: Option<Operation>) -> Result<Vec<Event>> {
         let record = Record {
+            binding: self.binding.clone(),
+            stopping: self.stopping,
+            turn_started_at: self.turn_started_at,
             info: self.info.clone(),
             thread: self.thread.clone(),
             // Session instructions are immutable and private to the provider.
@@ -281,6 +295,23 @@ impl Journal {
             self.remember(e.clone());
         }
         Ok(record.events)
+    }
+
+    pub fn pristine_codex(&self) -> bool {
+        let s = &self.info.summary;
+        s.provider == "codex"
+            && s.title.is_none()
+            && s.last_completed_seq.is_none()
+            && self.items.is_empty()
+            && !self.older
+    }
+
+    pub fn record_input(&mut self) -> Result<()> {
+        self.binding
+            .as_mut()
+            .context("missing agent binding")?
+            .inputs += 1;
+        Ok(())
     }
 
     pub fn item(&self, key: &str) -> Option<&Item> {

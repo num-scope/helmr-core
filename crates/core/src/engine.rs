@@ -1,9 +1,10 @@
 use crate::{
+    holder::{Binding, Control, Live, Welcome},
     id,
     ipc::{failure, response},
     journal::{Journal, Operation},
     now,
-    provider::{self, Input, Output, Runtime},
+    provider::{self, Input, Output},
 };
 use anyhow::Result;
 use helmr_protocol::{
@@ -21,6 +22,7 @@ use tokio::sync::mpsc;
 mod attachments;
 mod bots;
 mod completions;
+mod lifecycle;
 mod machines;
 mod workspace;
 mod worktrees;
@@ -37,7 +39,9 @@ pub enum EngineMsg {
     Activity(String, String, Option<helmr_protocol::workspace::Activity>),
     Request(String, Request),
     Disconnect(String),
-    Provider(String, String, Output),
+    Provider(crate::holder::Event),
+    Flush,
+    Reap,
     Shutdown,
 }
 
@@ -59,7 +63,12 @@ pub struct Engine {
     history: provider::native::History,
     operations: HashMap<String, Operation>,
     clients: HashMap<String, Client>,
-    runtimes: HashMap<String, Runtime>,
+    runtimes: HashMap<String, Live>,
+    holder_pid: u32,
+    limits: lifecycle::Limits,
+    pending: HashMap<String, (usize, usize)>,
+    flushing: bool,
+    reaper: Option<tokio::task::JoinHandle<()>>,
     tx: mpsc::Sender<EngineMsg>,
     bots: Vec<helmr_protocol::Bot>,
     bots_enabled: bool,
@@ -84,14 +93,28 @@ fn event_bytes(event: &Event) -> Vec<u8> {
 }
 
 impl Engine {
-    pub fn load(dir: PathBuf, tx: mpsc::Sender<EngineMsg>, fake: bool) -> Result<Self> {
+    pub fn load(dir: PathBuf, tx: mpsc::Sender<EngineMsg>, mut host: Welcome) -> Result<Self> {
+        let limits = lifecycle::Limits::load()?;
         let mut operations = HashMap::new();
         let (bots, bots_enabled) = bots::load(&dir)?;
         let mut sessions = Journal::load(&dir, &mut operations)?;
-        for j in sessions.values_mut() {
+        let mut runtimes = HashMap::new();
+        for (key, j) in &mut sessions {
             j.info.capabilities = provider::capabilities(&j.info.summary.provider);
             j.info.capabilities.resume &= j.thread.is_some();
-            if !matches!(j.info.summary.status, Status::Closed | Status::Failed) {
+            if matches!(j.info.summary.status, Status::Closed | Status::Failed) {
+                continue;
+            }
+            if let Some(live) = host.live.get(key)
+                && j.binding
+                    .as_ref()
+                    .is_some_and(|b| b.generation == live.generation && b.inputs == live.inputs)
+            {
+                runtimes.insert(key.clone(), host.live.remove(key).unwrap());
+                continue;
+            }
+            j.binding = None;
+            if !lifecycle::can_sleep(j) {
                 j.finish(
                     "failed",
                     Status::Failed,
@@ -100,7 +123,15 @@ impl Engine {
                 j.commit(None)?;
             }
         }
+        for key in host.live.into_keys() {
+            Control::Release(key).send()?;
+        }
         Ok(Self {
+            holder_pid: host.holder_pid,
+            limits,
+            pending: HashMap::new(),
+            flushing: false,
+            reaper: None,
             bots,
             bots_enabled,
             registry: workspace::load(&dir)?,
@@ -109,21 +140,28 @@ impl Engine {
             removing: None,
             dir,
             tx,
-            fake,
+            fake: host.fake,
             operations,
             sessions,
             history: Default::default(),
             clients: HashMap::new(),
             links: HashMap::new(),
-            runtimes: HashMap::new(),
+            runtimes,
         })
     }
 
-    pub fn run(mut self, mut rx: mpsc::Receiver<EngineMsg>) -> Result<()> {
+    pub fn run(mut self, mut rx: mpsc::Receiver<EngineMsg>) -> Result<bool> {
+        let mut restart = false;
         self.arm_schedule();
+        self.arm_reaper();
         while let Some(msg) = rx.blocking_recv() {
             match msg {
                 EngineMsg::Schedule => self.due_bots()?,
+                EngineMsg::Reap => self.reap()?,
+                EngineMsg::Flush => {
+                    self.flushing = false;
+                    self.flush()?;
+                }
                 EngineMsg::GitDone(key, id, removed, source, result) => {
                     self.git_jobs -= 1;
                     if removed {
@@ -208,10 +246,19 @@ impl Engine {
                         self.git(key, request.id, space, action, with_branches);
                         continue;
                     }
-                    let stop = matches!(request.command, Command::Stop {} | Command::StopIfIdle {});
+                    restart = matches!(request.command, Command::Restart {});
+                    let stop = restart
+                        || matches!(request.command, Command::Stop {} | Command::StopIfIdle {});
+                    if matches!(
+                        request.command,
+                        Command::Subscribe { .. } | Command::History { .. }
+                    ) {
+                        self.flush()?;
+                    }
                     let mut after = vec![];
                     let result = self.request(&key, request.command, &mut after)?;
                     let stop = stop && result.is_ok();
+                    restart &= stop;
                     if let Some(client) = self.clients.get(&key) {
                         let out = &client.out;
                         if out.try_send(response(request.id, result)).is_err()
@@ -224,24 +271,22 @@ impl Engine {
                         break;
                     }
                 }
-                EngineMsg::Provider(session, generation, output) => {
-                    if self
-                        .runtimes
-                        .get(&session)
-                        .is_some_and(|r| r.generation == generation)
-                    {
-                        self.output(&session, output)?;
-                    }
-                }
+                EngineMsg::Provider(event) => self.deliver(event)?,
                 EngineMsg::Shutdown => break,
             }
         }
-        Ok(())
+        self.flush()?;
+        Ok(restart)
     }
 
     fn commit(&mut self, key: &str, op: Option<Operation>) -> Result<()> {
         let j = self.sessions.get_mut(key).unwrap();
         let events = j.commit(op)?;
+        if self.pending.remove(key).is_some()
+            && let Some(b) = &j.binding
+        {
+            Control::Ack(key.into(), b.received).send()?;
+        }
         let notify = events.iter().any(|event| event.event == "session.status");
         let changed = event_bytes(&Event {
             event: "session.changed".into(),
@@ -264,6 +309,14 @@ impl Engine {
     }
 
     fn request(&mut self, client_id: &str, cmd: Command, after: &mut Vec<Event>) -> Result<Reply> {
+        if matches!(cmd, Command::Restart {})
+            && (self.git_jobs != 0 || self.clients.values().any(|c| c.upload.is_some()))
+        {
+            return Ok(Err(failure(
+                "busy",
+                "请等待 Git 操作和附件上传结束后再重启",
+            )));
+        }
         if matches!(cmd, Command::StopIfIdle {})
             && (self.git_jobs != 0
                 || self.clients.values().any(|c| c.upload.is_some())
@@ -311,8 +364,14 @@ impl Engine {
             Command::BotSave { bot } => self.change_bot(Some(*bot), None),
             Command::BotDelete { id, revision } => self.change_bot(None, Some((id, revision))),
             Command::Status {} => Ok(
-                json!({"pid":std::process::id(),"sessions":self.sessions.len(),"running":self.runtimes.len()}),
+                json!({"pid":std::process::id(),"holder_pid":self.holder_pid,"sessions":self.sessions.len(),"running":self.runtimes.len(),
+                    "sleeping":self.sleeping_count(),"agent_memory_bytes":self.limits.memory_bytes,
+                    "max_agents":self.limits.max_agents,"idle_seconds":self.limits.idle_seconds}),
             ),
+            Command::Resources {} => Ok(self.resources()),
+            Command::Restart {} => {
+                Ok(json!({"restarting":true,"pid":std::process::id(),"holder_pid":self.holder_pid}))
+            }
             Command::Stop {} | Command::StopIfIdle {} => Ok(json!({"stopping":true})),
             Command::Models { provider, cwd }
                 if crate::executable(&provider, self.fake).is_some() =>
@@ -476,6 +535,28 @@ impl Engine {
         } else {
             cmd
         };
+        // Select a victim without disturbing it until validation succeeds.
+        let mut evict = Vec::new();
+        if !self.runtimes.contains_key(&key)
+            && (matches!(cmd, Command::Create { .. })
+                || self.sessions.get(&key).is_some_and(|j| match &cmd {
+                    Command::Resume { .. } | Command::Permission { .. } => {
+                        j.thread.is_some()
+                            && matches!(j.info.summary.status, Status::Idle | Status::Failed)
+                    }
+                    Command::Send { mode, .. } => mode == "start" && lifecycle::can_sleep(j),
+                    _ => false,
+                }))
+        {
+            let (victims, full) = self.pressure(true);
+            evict = victims;
+            if full {
+                return Ok(Err(failure(
+                    "agent_limit",
+                    "运行中的智能体已达上限，请等待任务结束或关闭空闲会话",
+                )));
+            }
+        }
         let result = if let Command::Create {
             provider,
             cwd,
@@ -660,6 +741,10 @@ impl Engine {
                     // Rebind the same thread so native commands also see the new permissions.
                     j.info.capabilities = capabilities;
                     j.info.summary.settings.permission_mode = Some(mode);
+                    if j.pristine_codex() {
+                        j.thread = None;
+                        j.info.capabilities.resume = false;
+                    }
                     j.status(Status::Working);
                     start = true;
                     json!(j.info)
@@ -720,6 +805,17 @@ impl Engine {
                             if status != Status::Idle {
                                 return Ok(Err(failure("not_idle", "session not idle")));
                             }
+                            if !self.runtimes.contains_key(&key) {
+                                let agent = &j.info.summary.provider;
+                                executable = crate::executable(agent, self.fake);
+                                if !lifecycle::can_sleep(j) || executable.is_none() {
+                                    return Ok(Err(failure(
+                                        "provider_unavailable",
+                                        "无法唤醒智能体，请检查安装和会话记录",
+                                    )));
+                                }
+                                start = true;
+                            }
                             if let Some(next) = &mut options {
                                 let s = &mut j.info.summary;
                                 if !j.info.capabilities.turn_options
@@ -749,6 +845,12 @@ impl Engine {
                                 s.model = Some(next.model.clone());
                                 s.settings = next.settings.clone();
                                 s.model_source = Some(next.source.clone());
+                            }
+                            // Codex persists a new thread on its first turn. An
+                            // untouched draft has no native rollout to resume yet.
+                            if start && j.pristine_codex() {
+                                j.thread = None;
+                                j.info.capabilities.resume = false;
                             }
                             let turn = j.start_message(item_id.clone(), text.clone(), &attachments);
                             input = Some(Input::Start(text, attachments, options));
@@ -786,6 +888,11 @@ impl Engine {
                     json!({"item_id":item_id})
                 }
                 Command::Interrupt { .. } => {
+                    if !matches!(status, Status::Working | Status::Blocked)
+                        || !self.runtimes.contains_key(&key)
+                    {
+                        return Ok(Err(invalid("没有可中断的任务")));
+                    }
                     j.stopping = true;
                     j.clear_queue();
                     input = Some(Input::Interrupt);
@@ -817,7 +924,7 @@ impl Engine {
                 }
                 Command::Close { .. } => {
                     j.finish("interrupted", Status::Closed, None);
-                    self.runtimes.remove(&key);
+                    j.binding = None;
                     json!({})
                 }
                 Command::Resume { .. } => {
@@ -830,13 +937,27 @@ impl Engine {
                     {
                         return Ok(Err(unsupported()));
                     }
-                    j.status(Status::Idle);
+                    j.status(Status::Working);
                     start = true;
                     json!(j.info)
                 }
                 _ => unreachable!(),
             }
         };
+        for victim in evict {
+            self.sleep_agent(&victim)?;
+        }
+        let j = self.sessions.get_mut(&key).unwrap();
+        if start {
+            j.binding = Some(Binding {
+                generation: id(),
+                inputs: 0,
+                received: 0,
+            });
+        }
+        if input.is_some() {
+            j.record_input()?;
+        }
         let op = Operation {
             id: op_id.into(),
             fingerprint,
@@ -844,25 +965,33 @@ impl Engine {
         };
         self.commit(&key, Some(op.clone()))?;
         self.operations.insert(op.id.clone(), op);
+        let j = &self.sessions[&key];
         if start {
-            // Release the agent's single-writer lock before resuming this thread.
-            self.runtimes.remove(&key);
-            let j = &self.sessions[&key];
-            let s = &j.info.summary;
-            let runtime = provider::spawn(
-                self.tx.clone(),
-                s,
+            let generation = j.binding.as_ref().unwrap().generation.clone();
+            Control::Start {
+                generation: generation.clone(),
+                summary: Box::new(j.info.summary.clone()),
                 executable,
-                j.instructions.clone(),
-                j.thread.clone(),
+                instructions: j.instructions.clone(),
+                thread: j.thread.clone(),
                 importing,
+            }
+            .send()?;
+            self.runtimes.insert(
+                key.clone(),
+                Live {
+                    generation,
+                    inputs: 0,
+                    pid: None,
+                    available: Vec::new(),
+                },
             );
-            self.runtimes.insert(key.clone(), runtime);
+            self.arm_reaper();
+        } else if j.info.summary.status == Status::Closed {
+            self.sleep_agent(&key)?;
         }
-        if let Some(input) = input
-            && self.runtimes[&key].commands.try_send(input).is_err()
-        {
-            self.output(&key, Output::Exit("provider unavailable".into()))?;
+        if let Some(input) = input {
+            Control::Send(key, input).send()?;
         }
         Ok(Ok(result))
     }
@@ -877,6 +1006,12 @@ impl Engine {
                 }
                 j.start_continuation();
             }
+            Output::Process(pid) => {
+                if let Some(runtime) = self.runtimes.get_mut(key) {
+                    runtime.pid = Some(pid);
+                }
+                return Ok(());
+            }
             Output::Commands(commands) => {
                 if let Some(runtime) = self.runtimes.get_mut(key) {
                     runtime.available = commands;
@@ -890,16 +1025,13 @@ impl Engine {
                     return Ok(());
                 }
                 let mut turn = None;
-                for (i, (kind, text)) in messages.into_iter().enumerate() {
+                for (kind, text) in messages {
                     if kind == Kind::User || turn.is_none() {
                         turn = Some(id());
                     }
                     j.info.summary.active_turn_id = turn.clone();
                     j.put(id(), kind, State::Done, text, json!({}));
                     j.info.summary.active_turn_id = None;
-                    if i % 16 == 15 {
-                        j.commit(None)?;
-                    }
                 }
                 j.commit(None)?;
                 return Ok(());
@@ -932,19 +1064,22 @@ impl Engine {
                     j.status(j.info.summary.status);
                 }
             }
+            Output::Exit(_) if lifecycle::can_sleep(j) => {
+                return self.sleep_agent(key);
+            }
             Output::Exit(message) => {
                 j.finish("failed", Status::Failed, Some(message));
-                self.runtimes.remove(key);
+                j.binding = None;
             }
             _ if j.info.summary.active_turn_id.is_none() => return Ok(()),
             Output::End(outcome, error) => {
                 let status = if outcome == "failed" {
-                    self.runtimes.remove(key);
+                    j.binding = None;
                     Status::Failed
                 } else {
                     Status::Idle
                 };
-                j.finish(outcome, status, error);
+                j.finish(&outcome, status, error);
                 if let Some(queued) = j.queue.first().cloned() {
                     let allowed = j.info.summary.bot_id.as_ref().is_none_or(|id| {
                         self.bots_enabled && self.bots.iter().any(|b| &b.id == id && !b.paused)
@@ -1010,18 +1145,25 @@ impl Engine {
                 if before + delta.len() > MAX_TEXT * 4 {
                     return self.output(key, Output::Exit("message limit exceeded".into()));
                 }
+                let bytes = delta.len();
                 j.emit("item.append_text", json!({"item_id":item,"delta":delta}));
+                if self.defer(key, bytes) {
+                    return Ok(());
+                }
+                return self.commit(key, None);
             }
         }
         // The receipt, dequeue and next turn are durable before another provider call.
+        if next.is_some() {
+            j.record_input()?;
+        }
+        let failed = j.info.summary.status == Status::Failed;
         self.commit(key, None)?;
-        if let Some(input) = next
-            && self
-                .runtimes
-                .get(key)
-                .is_none_or(|rt| rt.commands.try_send(input).is_err())
-        {
-            self.output(key, Output::Exit("provider unavailable".into()))?;
+        if failed {
+            self.sleep_agent(key)?;
+        }
+        if let Some(input) = next {
+            Control::Send(key.into(), input).send()?;
         }
         Ok(())
     }

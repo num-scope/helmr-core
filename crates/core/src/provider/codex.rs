@@ -182,6 +182,8 @@ pub(super) async fn run(
             model_source.as_ref().and_then(|s| s.profile.as_deref()),
         )
         .await?;
+        sink.emit(Output::Process(server._child.id().context("Codex exited")?))
+            .await?;
         let expected = params["threadId"].clone();
         if !expected.is_null() && settings.permission_mode.as_deref() == Some("native") {
             native_permissions(&mut server, &mut params).await?;
@@ -404,7 +406,7 @@ pub(super) async fn run(
                     json!({}),
                 ))
                 .await?;
-                sink.emit(Output::End("interrupted", None)).await?;
+                sink.emit(Output::End("interrupted".into(), None)).await?;
             }
             continue;
         }
@@ -519,7 +521,7 @@ pub(super) async fn run(
             turn = None;
             interrupt = false;
             requests.clear();
-            sink.emit(Output::End(outcome, error)).await?;
+            sink.emit(Output::End(outcome.into(), error)).await?;
         } else if p["turnId"] == current {
             items::map_item(sink, method, p, current).await?;
         }

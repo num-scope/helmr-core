@@ -95,7 +95,11 @@ pub async fn connection(
     result
 }
 
-pub async fn control(socket: helmr_client::LocalStream, token: String, action: &str) -> Result<()> {
+pub async fn control(
+    socket: helmr_client::LocalStream,
+    token: String,
+    action: &str,
+) -> Result<Value> {
     let mut stream = BufReader::new(socket);
     for (id, command) in [
         (
@@ -109,6 +113,7 @@ pub async fn control(socket: helmr_client::LocalStream, token: String, action: &
         (
             2,
             match action {
+                "restart" => Command::Restart {},
                 "stop" => Command::Stop {},
                 "stop-if-idle" => Command::StopIfIdle {},
                 _ => Command::Status {},
@@ -126,8 +131,8 @@ pub async fn control(socket: helmr_client::LocalStream, token: String, action: &
             bail!("{}", error.message);
         }
         if id == 2 {
-            println!("{}", reply.result.context("missing response")?);
+            return reply.result.context("missing response");
         }
     }
-    Ok(())
+    unreachable!()
 }

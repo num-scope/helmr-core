@@ -117,6 +117,8 @@ pub(super) async fn run(
             .arg(format!("Helmr instructions:\n{text}"));
     }
     let (mut child, _group) = super::spawn_agent(&mut cmd).context("无法启动 Pi")?;
+    sink.emit(Output::Process(child.id().context("Pi exited")?))
+        .await?;
     let mut stdin = child.stdin.take().context("Pi 输入通道不可用")?;
     let mut stdout = BufReader::new(child.stdout.take().context("Pi 输出通道不可用")?);
     let mut buf = Vec::new();
@@ -318,14 +320,14 @@ pub(super) async fn run(
         }
         active = false;
         let outcome = if interrupted {
-            Output::End("interrupted", None)
+            Output::End("interrupted".into(), None)
         } else if failed {
             Output::End(
-                "failed",
+                "failed".into(),
                 Some("Pi 请求失败，请检查供应商配置和登录状态".into()),
             )
         } else {
-            Output::End("completed", None)
+            Output::End("completed".into(), None)
         };
         sink.emit(outcome).await?;
     }
