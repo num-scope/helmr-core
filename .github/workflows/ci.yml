@@ -24,7 +24,9 @@ jobs:
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
-      - run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/smoke.py
+      - name: Verify daemon and CLI
+        timeout-minutes: 2
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/smoke.py
       - name: Check release version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash

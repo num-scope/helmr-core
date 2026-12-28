@@ -16,6 +16,7 @@ with tempfile.TemporaryDirectory(prefix="hm-", dir="/tmp" if sys.platform == "da
     env = dict(os.environ, HELMR_HOME=root, HELMR_CORE=str(daemon), HELMR_FAKE="1")
 
     def run(*args, check=True):
+        print(Path(args[0]).name, args[1], flush=True)
         return subprocess.run(args, env=env, timeout=20, capture_output=True, check=check)
 
     def call(*args):
