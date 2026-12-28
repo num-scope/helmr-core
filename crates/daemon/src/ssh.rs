@@ -10,7 +10,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    net::UnixStream,
     process::Command,
     time::timeout,
 };
@@ -39,7 +38,9 @@ impl InstallRequest {
         let parent = exe
             .parent()
             .ok_or_else(|| io::Error::other("找不到应用目录"))?;
-        let path = if parent.ends_with("MacOS") {
+        let path = if parent.join("cores").is_dir() {
+            parent.join("cores").join(self.target).join("helmr-core")
+        } else if parent.ends_with("MacOS") {
             parent
                 .join("../Resources/cores")
                 .join(self.target)
@@ -86,7 +87,7 @@ fn command(host: &str, args: &str) -> io::Result<Command> {
     let mut cmd = Command::new(program);
     // Only compile-time literals, an allowlisted target and a hex digest
     // enter the remote shell command. The host remains a separate SSH argument.
-    let script = SCRIPT.replace('\'', "'\\''");
+    let script = SCRIPT.replace("\r\n", "\n").replace('\'', "'\\''");
     cmd.args([
         "-T",
         "-oBatchMode=yes",
@@ -122,7 +123,7 @@ fn failure(code: Option<i32>) -> io::Error {
 }
 
 pub(super) enum Remote {
-    Ready(UnixStream),
+    Ready(tokio::io::DuplexStream),
     NeedsInstall(InstallRequest),
 }
 
@@ -178,8 +179,8 @@ async fn probe(host: &str) -> io::Result<Remote> {
         request.binary()?;
         return Ok(Remote::NeedsInstall(request));
     }
-    let (a, b) = UnixStream::pair()?;
-    let (mut rx, mut tx) = a.into_split();
+    let (a, b) = tokio::io::duplex(65536);
+    let (mut rx, mut tx) = tokio::io::split(a);
     let mut input = child.stdin.take().unwrap();
     tokio::spawn(async move {
         tokio::select! {
@@ -194,8 +195,8 @@ async fn probe(host: &str) -> io::Result<Remote> {
 /// Upgrade this authenticated local connection to a dedicated SSH bridge.
 /// Only the explicit, matching approval may start an upload.
 pub async fn tunnel(
-    mut local: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut writer: tokio::net::unix::OwnedWriteHalf,
+    mut local: BufReader<impl tokio::io::AsyncRead + Unpin>,
+    mut writer: impl tokio::io::AsyncWrite + Unpin,
     id: serde_json::Value,
     host: String,
     approval: Option<String>,
@@ -238,7 +239,7 @@ pub async fn tunnel(
     writer
         .write_all(&response(id, Ok(json!({"ready":true}))))
         .await?;
-    let (rx, mut tx) = remote.split();
+    let (rx, mut tx) = tokio::io::split(&mut remote);
     let link = crate::id();
     let forward = async {
         let mut read = BufReader::new(rx);

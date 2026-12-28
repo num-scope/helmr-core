@@ -14,11 +14,14 @@ pub use ipc::{failure, frame, response};
 use anyhow::{Result, ensure};
 use engine::{Engine, EngineMsg};
 use std::{
-    env,
-    fs::{self, Permissions},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    env, fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
+};
+#[cfg(unix)]
+use std::{
+    fs::Permissions,
+    os::unix::fs::{MetadataExt, PermissionsExt},
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -36,10 +39,13 @@ fn now() -> u64 {
 pub fn private_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
     let meta = fs::symlink_metadata(path)?;
+    ensure!(meta.is_dir(), "unsafe data directory");
+    #[cfg(unix)]
     ensure!(
-        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() },
+        meta.uid() == unsafe { libc::geteuid() },
         "unsafe data directory"
     );
+    #[cfg(unix)]
     if meta.mode() & 0o077 != 0 {
         ensure!(
             fs::read_dir(path)?.next().is_none(),
@@ -55,10 +61,7 @@ fn agent_dirs(fallback: bool) -> Vec<PathBuf> {
         .filter(|dir| dir.is_absolute())
         .collect::<Vec<_>>();
     if fallback {
-        if let Some(home) = env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|h| h.is_absolute())
-        {
+        if let Some(home) = std::env::home_dir().filter(|h| h.is_absolute()) {
             for sub in [
                 ".local/bin",
                 ".vite-plus/bin",
@@ -71,13 +74,24 @@ fn agent_dirs(fallback: bool) -> Vec<PathBuf> {
                 dirs.push(home.join(sub));
             }
         }
+        #[cfg(unix)]
         dirs.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
+        #[cfg(windows)]
+        if let Some(appdata) = env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
     }
     dirs
 }
 
 fn executable(agent: &str, fake: bool) -> Option<PathBuf> {
     provider::driver(agent)?;
+    #[cfg(windows)]
+    return agent_dirs(!fake)
+        .into_iter()
+        .flat_map(|dir| ["exe", "cmd", "bat"].map(|ext| dir.join(agent).with_extension(ext)))
+        .find(|path| path.is_file());
+    #[cfg(unix)]
     agent_dirs(!fake)
         .into_iter()
         .map(|d| d.join(agent))

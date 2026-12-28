@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 helmr-core = { path = "../core" }
+helmr-client = { path = "../client" }
 helmr-protocol = { path = "../protocol" }
 anyhow = "1"
 libc = "0.2"

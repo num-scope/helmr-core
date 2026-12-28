@@ -1,6 +1,6 @@
 use super::*;
 use helmr_protocol::workspace::{Registry, Workspace, valid_host};
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{fs, io::Write, path::Path};
 
 const LIMIT: usize = MAX_FRAME / 2;
 
@@ -95,9 +95,8 @@ impl Engine {
         let dest = self.dir.with_file_name("workspace.json");
         let tmp = dest.with_extension(id());
         let save = || -> std::io::Result<()> {
-            let mut file = fs::OpenOptions::new()
+            let mut file = helmr_protocol::private_file()
                 .create_new(true)
-                .mode(0o600)
                 .write(true)
                 .open(&tmp)?;
             file.write_all(&bytes)?;

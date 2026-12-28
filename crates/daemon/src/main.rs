@@ -1,29 +1,31 @@
 use anyhow::{Context, Result, bail, ensure};
 mod ipc;
+mod local;
 mod ssh;
 mod transport;
 use helmr_core::{Runtime, private_dir};
 use std::{
-    fs::{self, OpenOptions, Permissions},
+    fs,
     io::Write,
-    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
-use tokio::{
-    net::UnixListener,
-    signal::unix::{SignalKind, signal},
-    task::JoinSet,
-    time::timeout,
-};
+use tokio::{task::JoinSet, time::timeout};
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 use std::{
     env,
-    os::unix::process::CommandExt,
     process::{Command, Stdio},
     time::Duration,
 };
+
+#[cfg(unix)]
+use std::os::unix::{
+    fs::{MetadataExt, OpenOptionsExt},
+    process::CommandExt,
+};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
@@ -31,7 +33,7 @@ fn main() -> Result<()> {
     let flags = args.collect::<Vec<_>>();
     if matches!(command.as_str(), "" | "--help" | "-h") {
         println!(
-            "helmr-core daemon [--detach] [--fake]\nhelmr-core status | stop | bridge\nHELMR_HOME defaults to ~/.config/helmr"
+            "helmr-core daemon [--detach] [--fake]\nhelmr-core status | stop | stop-if-idle | bridge\nHELMR_HOME overrides the per-user data directory"
         );
         return Ok(());
     }
@@ -49,29 +51,33 @@ fn main() -> Result<()> {
     );
     let home = helmr_protocol::home().context("missing home directory")?;
     ensure!(home.is_absolute(), "HELMR_HOME must be absolute");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     if flags.iter().any(|f| f == "--detach") {
-        let mut child = Command::new(env::current_exe()?)
+        let mut command = Command::new(env::current_exe()?);
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000 | 0x00000200);
+        let mut child = command
             .arg("daemon")
             .args(flags.iter().filter(|f| *f != "--detach"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .process_group(0)
             .spawn()?;
         for _ in 0..100 {
             if child.try_wait()?.is_some() {
                 bail!("daemon failed to start; run in foreground for details");
             }
-            if std::os::unix::net::UnixStream::connect(home.join("core.sock")).is_ok() {
+            if runtime.block_on(helmr_client::connect_local(&home)).is_ok() {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         bail!("daemon startup timeout");
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     if command == "bridge" {
         let result = runtime.block_on(transport::bridge(&home));
         // Tokio stdin can still be blocked in a read after the daemon closes
@@ -82,28 +88,37 @@ fn main() -> Result<()> {
     runtime.block_on(async {
         match command.as_str() {
             "daemon" => serve(home, flags.iter().any(|f| f == "--fake")).await,
-            "status" | "stop" => control(&home, command == "stop").await,
+            "status" | "stop" | "stop-if-idle" => control(&home, &command).await,
             _ => bail!("unknown command; use --help"),
         }
     })
 }
 
-pub async fn control(home: &Path, stop: bool) -> Result<()> {
-    let socket = tokio::net::UnixStream::connect(home.join("core.sock"))
-        .await
-        .context("daemon not running")?;
+pub async fn control(home: &Path, action: &str) -> Result<()> {
+    let socket = match helmr_client::connect_local(home).await {
+        Err(e)
+            if action == "stop-if-idle"
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+        {
+            return Ok(());
+        }
+        r => r.context("daemon not running")?,
+    };
     let token = fs::read_to_string(home.join("core.token"))?;
-    timeout(Duration::from_secs(5), ipc::control(socket, token, stop)).await?
+    timeout(Duration::from_secs(5), ipc::control(socket, token, action)).await?
 }
 pub async fn serve(home: PathBuf, fake: bool) -> Result<()> {
     ensure!(home.is_absolute(), "core home must be absolute");
     private_dir(&home)?;
-    let lock = OpenOptions::new()
-        .write(true)
+    let mut options = helmr_protocol::private_file();
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let lock = options
         .create(true)
         .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
         .open(home.join("core.lock"))?;
     lock.try_lock().context("another daemon holds core.lock")?;
     let dir = home.join("sessions");
@@ -111,8 +126,10 @@ pub async fn serve(home: PathBuf, fake: bool) -> Result<()> {
     let token_path = home.join("core.token");
     let token = if token_path.exists() {
         let meta = fs::symlink_metadata(&token_path)?;
+        ensure!(meta.is_file(), "unsafe token file");
+        #[cfg(unix)]
         ensure!(
-            meta.is_file() && meta.mode() & 0o077 == 0 && meta.uid() == unsafe { libc::geteuid() },
+            meta.mode() & 0o077 == 0 && meta.uid() == unsafe { libc::geteuid() },
             "unsafe token file"
         );
         let token = fs::read_to_string(&token_path)?;
@@ -120,37 +137,26 @@ pub async fn serve(home: PathBuf, fake: bool) -> Result<()> {
         token
     } else {
         let token = format!("{}{}", id(), id());
-        OpenOptions::new()
+        helmr_protocol::private_file()
             .create_new(true)
             .write(true)
-            .mode(0o600)
             .open(token_path)?
             .write_all(token.as_bytes())?;
         token
     };
     let (runtime, engine) = Runtime::open(dir, fake)?;
-    let socket = home.join("core.sock");
-    if let Ok(meta) = fs::symlink_metadata(&socket) {
-        ensure!(
-            meta.file_type().is_socket(),
-            "unexpected file at socket path"
-        );
-        fs::remove_file(&socket)?;
-    }
-    let listener = UnixListener::bind(&socket)?;
-    fs::set_permissions(&socket, Permissions::from_mode(0o600))?;
-    let mut term = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut listener = local::Listener::bind(&home)?;
+    let signal = local::shutdown_signal();
+    tokio::pin!(signal);
     let mut task = tokio::task::spawn_blocking(engine);
     let mut clients = JoinSet::new();
     let result = loop {
         tokio::select! {
             r=&mut task=>break r?,
-            _=term.recv()=>break shutdown(&runtime,task).await,
-            _=interrupt.recv()=>break shutdown(&runtime,task).await,
+            _=&mut signal=>break shutdown(&runtime,task).await,
             Some(_)=clients.join_next()=>{},
             incoming=listener.accept()=>{
-                let Ok((connection,_))=incoming else{continue;};
+                let connection = incoming?;
                 if clients.len()>=64 {continue;}
                 let tx=runtime.clone();
                 let token=token.clone();
@@ -159,7 +165,6 @@ pub async fn serve(home: PathBuf, fake: bool) -> Result<()> {
         }
     };
     drop(listener);
-    let _ = fs::remove_file(socket);
     let _ = timeout(Duration::from_millis(250), async {
         while clients.join_next().await.is_some() {}
     })

@@ -5,7 +5,6 @@ use helmr_protocol::{Command, Request};
 use std::{path::Path, time::Duration};
 use tokio::{
     io::{self, AsyncWriteExt, BufReader},
-    net::UnixStream,
     time::timeout,
 };
 
@@ -19,12 +18,12 @@ pub async fn bridge(home: &Path) -> Result<()> {
         anyhow::bail!("expected hello")
     };
     ensure!(token.is_empty(), "SSH client must not send a local token");
-    let mut socket = UnixStream::connect(home.join("core.sock")).await?;
+    let mut socket = helmr_client::connect_local(home).await?;
     *token = std::fs::read_to_string(home.join("core.token"))?;
     let mut data = serde_json::to_vec(&hello)?;
     data.push(b'\n');
     socket.write_all(&data).await?;
-    let (mut read, mut write) = socket.into_split();
+    let (mut read, mut write) = io::split(socket);
     tokio::select! {
         result=io::copy(&mut input,&mut write)=>{result?;},
         result=io::copy(&mut read,&mut output)=>{result?;},

@@ -240,7 +240,6 @@ version = "0.0.45"
 dependencies = [
  "base64",
  "helmr-protocol",
- "libc",
  "serde",
  "serde_json",
  "tokio",
@@ -252,6 +251,7 @@ version = "0.0.45"
 dependencies = [
  "anyhow",
  "base64",
+ "globset",
  "helmr-protocol",
  "ignore",
  "libc",
@@ -261,6 +261,7 @@ dependencies = [
  "tokio",
  "toml",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -268,6 +269,7 @@ name = "helmr-daemon"
 version = "0.0.45"
 dependencies = [
  "anyhow",
+ "helmr-client",
  "helmr-core",
  "helmr-protocol",
  "libc",
@@ -281,6 +283,7 @@ dependencies = [
 name = "helmr-protocol"
 version = "0.0.45"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
 ]

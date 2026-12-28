@@ -6,13 +6,16 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::{
     io::{AsyncWriteExt, BufReader},
-    net::UnixStream,
     sync::mpsc,
     time::timeout,
 };
 
-pub async fn connection(socket: UnixStream, token: &str, tx: Runtime) -> Result<()> {
-    let (read, mut write) = socket.into_split();
+pub async fn connection(
+    socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    token: &str,
+    tx: Runtime,
+) -> Result<()> {
+    let (read, mut write) = tokio::io::split(socket);
     let mut read = BufReader::new(read);
     let mut buf = vec![];
     let first = timeout(Duration::from_secs(5), frame(&mut read, &mut buf)).await??;
@@ -92,7 +95,7 @@ pub async fn connection(socket: UnixStream, token: &str, tx: Runtime) -> Result<
     result
 }
 
-pub async fn control(socket: UnixStream, token: String, stop: bool) -> Result<()> {
+pub async fn control(socket: helmr_client::LocalStream, token: String, action: &str) -> Result<()> {
     let mut stream = BufReader::new(socket);
     for (id, command) in [
         (
@@ -105,10 +108,10 @@ pub async fn control(socket: UnixStream, token: String, stop: bool) -> Result<()
         ),
         (
             2,
-            if stop {
-                Command::Stop {}
-            } else {
-                Command::Status {}
+            match action {
+                "stop" => Command::Stop {},
+                "stop-if-idle" => Command::StopIfIdle {},
+                _ => Command::Status {},
             },
         ),
     ] {

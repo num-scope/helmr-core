@@ -177,9 +177,10 @@ impl Engine {
                         self.git(key, request.id, space, action, with_branches);
                         continue;
                     }
-                    let stop = matches!(request.command, Command::Stop {});
+                    let stop = matches!(request.command, Command::Stop {} | Command::StopIfIdle {});
                     let mut after = vec![];
                     let result = self.request(&key, request.command, &mut after)?;
+                    let stop = stop && result.is_ok();
                     if let Some(client) = self.clients.get(&key) {
                         let out = &client.out;
                         if out.try_send(response(request.id, result)).is_err()
@@ -232,6 +233,16 @@ impl Engine {
     }
 
     fn request(&mut self, client_id: &str, cmd: Command, after: &mut Vec<Event>) -> Result<Reply> {
+        if matches!(cmd, Command::StopIfIdle {})
+            && (self.git_jobs != 0
+                || self.clients.values().any(|c| c.upload.is_some())
+                || self
+                    .sessions
+                    .values()
+                    .any(|j| matches!(j.info.summary.status, Status::Working | Status::Blocked)))
+        {
+            return Ok(Err(failure("busy", "请等待本机任务和审批结束后再更新")));
+        }
         let client = self.clients.get_mut(client_id).unwrap();
         let reply = match cmd {
             Command::Hello { .. } => Err(invalid("already connected")),
@@ -271,7 +282,7 @@ impl Engine {
             Command::Status {} => Ok(
                 json!({"pid":std::process::id(),"sessions":self.sessions.len(),"running":self.runtimes.len()}),
             ),
-            Command::Stop {} => Ok(json!({"stopping":true})),
+            Command::Stop {} | Command::StopIfIdle {} => Ok(json!({"stopping":true})),
             Command::Models { provider, cwd }
                 if crate::executable(&provider, self.fake).is_some() =>
             {

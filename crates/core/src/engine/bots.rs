@@ -1,7 +1,7 @@
 //! Bots and their timers live on the machine that executes their jobs.
 use super::*;
 use helmr_protocol::{Bot, BotRef};
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path, time::Duration};
+use std::{fs, io::Write, path::Path, time::Duration};
 
 pub(super) fn load(dir: &Path) -> Result<(Vec<Bot>, bool)> {
     #[derive(serde::Deserialize)]
@@ -42,10 +42,9 @@ impl Engine {
         let file = self.dir.with_file_name("bots.json");
         let tmp = file.with_extension(id());
         let save = || -> std::io::Result<()> {
-            let mut out = fs::OpenOptions::new()
+            let mut out = helmr_protocol::private_file()
                 .create_new(true)
                 .write(true)
-                .mode(0o600)
                 .open(&tmp)?;
             out.write_all(&bytes)?;
             out.sync_all()?;

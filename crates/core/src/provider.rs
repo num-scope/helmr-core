@@ -150,7 +150,7 @@ async fn write(stdin: &mut ChildStdin, msg: Value) -> Result<()> {
 
 fn attachments(mut text: String, paths: Vec<String>) -> Result<(String, Vec<Value>)> {
     use base64::prelude::*;
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    use std::io::Read;
     let mut images = Vec::new();
     let mut left = 16 * 1024 * 1024;
     for path in paths {
@@ -158,10 +158,7 @@ fn attachments(mut text: String, paths: Vec<String>) -> Result<(String, Vec<Valu
             text.push_str(&format!("\nAttached file: {path:?}"));
             continue;
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&path)?;
+        let file = helmr_protocol::open_input(&path)?;
         ensure!(file.metadata()?.is_file(), "图片不可用");
         let mut data = Vec::new();
         file.take(left as u64 + 1).read_to_end(&mut data)?;
@@ -181,12 +178,63 @@ fn attachments(mut text: String, paths: Vec<String>) -> Result<(String, Vec<Valu
     Ok((text, images))
 }
 
+#[cfg(unix)]
 struct ProcessGroup(i32);
+#[cfg(unix)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         // The child starts a dedicated process group before exec.
         unsafe {
             libc::kill(-self.0, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ProcessGroup {
+    _job: std::os::windows::io::OwnedHandle,
+}
+
+fn spawn_agent(command: &mut Command) -> Result<(tokio::process::Child, ProcessGroup)> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        let child = command.process_group(0).spawn()?;
+        let group = ProcessGroup(child.id().context("missing process id")? as i32);
+        Ok((child, group))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::*;
+        let child = command.creation_flags(0x08000000).spawn()?;
+        // The job handle stays open until the session ends, including for npm launchers.
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let job = OwnedHandle::from_raw_handle(handle);
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            ) == 0
+                || AssignProcessToJobObject(
+                    job.as_raw_handle(),
+                    child.raw_handle().context("missing child handle")?,
+                ) == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok((child, ProcessGroup { _job: job }))
         }
     }
 }
@@ -201,15 +249,7 @@ struct AppServer {
 
 impl AppServer {
     fn launch(command: &mut Command) -> Result<Self> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-            .context("无法启动智能体进程")?;
-        let _group = ProcessGroup(child.id().context("missing process id")? as i32);
+        let (mut child, _group) = spawn_agent(command).context("无法启动智能体进程")?;
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         Ok(Self {

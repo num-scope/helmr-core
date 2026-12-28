@@ -10,5 +10,4 @@ helmr-protocol={path="../protocol"}
 serde_json.workspace=true
 serde.workspace=true
 base64="0.23"
-libc="0.2"
 tokio={version="1", features=["rt","time","sync","macros","net","io-util","process"]}

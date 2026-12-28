@@ -3,12 +3,7 @@
 use super::*;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use helmr_protocol::{MAX_UPLOAD, UPLOAD_CHUNK};
-use std::{
-    fs,
-    io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::Path,
-};
+use std::{fs, io::Write, path::Path};
 
 pub(super) struct Upload {
     dir: PathBuf,
@@ -28,11 +23,13 @@ impl Drop for Upload {
 
 fn start(root: &Path, name: String) -> std::io::Result<Upload> {
     let dir = root.join(id());
-    fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let file = fs::OpenOptions::new()
+    let builder = &mut fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+    builder.create(&dir)?;
+    let file = helmr_protocol::private_file()
         .write(true)
         .create_new(true)
-        .mode(0o600)
         .open(dir.join(&name))
         .inspect_err(|_| {
             let _ = fs::remove_dir(&dir);
@@ -57,6 +54,7 @@ pub(super) fn receive(
     let previous = slot.take();
     if name.len() > 255
         || name.contains(char::is_control)
+        || cfg!(windows) && name.contains(':')
         || Path::new(&name).file_name() != Some(name.as_ref())
         || data.len() > UPLOAD_CHUNK.div_ceil(3) * 4
     {

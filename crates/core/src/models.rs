@@ -1,9 +1,7 @@
 //! Configuration discovery is local and read-only, including on SSH hosts.
 use helmr_protocol::{ModelOption, ModelSource};
 use std::{
-    fs,
     io::{ErrorKind, Read},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 type Result<T> = std::result::Result<T, &'static str>;
@@ -11,11 +9,7 @@ const UNREADABLE: &str = "无法读取智能体配置";
 const INVALID: &str = "智能体配置文件类型或大小无效";
 const UNAVAILABLE: &str = "当前配置中没有该供应商或模型，请重新选择";
 pub(super) fn read(path: &Path, limit: u64) -> Result<Option<String>> {
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-    {
+    let file = match helmr_protocol::open_input(path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(UNREADABLE),

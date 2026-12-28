@@ -25,6 +25,11 @@ pub fn execute(space: &str, action: Action, with_branches: bool) -> Result<Loade
 }
 fn git(dir: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
     for key in [
         "GIT_DIR",
         "GIT_WORK_TREE",

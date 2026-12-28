@@ -39,12 +39,16 @@ fn label(name: Option<String>, id: &str) -> String {
         .unwrap_or_else(|| id.into())
 }
 
-pub fn models() -> Result<Vec<ModelOption>, &'static str> {
-    let dir = env::var_os("PI_CODING_AGENT_DIR")
+pub(crate) fn directory() -> Result<PathBuf, &'static str> {
+    env::var_os("PI_CODING_AGENT_DIR")
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".pi/agent")))
+        .or_else(|| std::env::home_dir().map(|p| p.join(".pi/agent")))
         .filter(|p| p.is_absolute())
-        .ok_or("无法定位 Pi 配置目录")?;
+        .ok_or("无法定位 Pi 配置目录")
+}
+
+pub fn models() -> Result<Vec<ModelOption>, &'static str> {
+    let dir = directory()?;
     let settings: Settings = serde_json::from_str(
         read(&dir.join("settings.json"), 1024 * 1024)?
             .as_deref()

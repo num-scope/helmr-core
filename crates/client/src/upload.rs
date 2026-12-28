@@ -3,7 +3,7 @@
 use super::*;
 use base64::prelude::*;
 use helmr_protocol::{MAX_ATTACHMENTS, MAX_UPLOAD, UPLOAD_CHUNK};
-use std::{io::Read, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{io::Read, path::Path};
 
 #[derive(Default)]
 pub(super) struct Batch {
@@ -56,10 +56,7 @@ impl Batch {
                 .filter(|_| path.is_absolute())
                 .ok_or_else(|| io::Error::other("附件路径无效"))?
                 .to_owned();
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(path)?;
+            let file = helmr_protocol::open_input(path)?;
             let meta = file.metadata()?;
             if !meta.is_file() || meta.len() > (MAX_UPLOAD - self.total) as u64 {
                 return Err(io::Error::other("只能上传普通文件，合计不能超过 16 MiB"));

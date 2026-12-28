@@ -7,9 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{BufRead, BufReader, Seek, SeekFrom, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -80,14 +79,16 @@ fn read_records(
         }
         if !line.ends_with(b"\n") {
             ensure!(end == u64::MAX, "truncated history page");
-            let mut tail = OpenOptions::new()
+            let mut tail = helmr_protocol::private_file()
                 .create_new(true)
                 .write(true)
-                .mode(0o600)
                 .open(path.with_extension(format!("partial-{}", id())))?;
             tail.write_all(&line)?;
             tail.sync_data()?;
-            OpenOptions::new().write(true).open(path)?.set_len(offset)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)?
+                .set_len(offset)?;
             break;
         }
         visit(
@@ -268,10 +269,9 @@ impl Journal {
         };
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
-        let mut file = OpenOptions::new()
+        let mut file = helmr_protocol::private_file()
             .create(true)
             .append(true)
-            .mode(0o600)
             .open(&self.path)?;
         let start = file.metadata()?.len();
         file.write_all(&line)?;

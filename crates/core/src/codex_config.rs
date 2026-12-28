@@ -243,7 +243,7 @@ pub fn models(cwd: Option<&str>) -> Result<Vec<ModelOption>> {
     let home = env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".codex")))
+        .or_else(|| std::env::home_dir().map(|p| p.join(".codex")))
         .ok_or(UNREADABLE)?;
     let base = layer(&home.join("config.toml"))?;
     let project = project_layer(&base, cwd)?;

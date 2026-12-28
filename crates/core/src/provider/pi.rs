@@ -1,12 +1,11 @@
 //! Pi RPC. Keep the agent process alive across turns, without persisting a Pi session.
-use super::{Input, Output, ProcessGroup, Sink, limited, write};
+use super::{Input, Output, Sink, limited, write};
 use crate::{id, ipc::bounded_frame};
 use anyhow::{Context, Result, ensure};
 use helmr_protocol::{Kind, MAX_TEXT, State, Summary};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
 use tokio::{io::BufReader, process::Command, sync::mpsc, time::timeout};
@@ -109,15 +108,7 @@ pub(super) async fn run(
         cmd.arg("--append-system-prompt")
             .arg(format!("Helmr instructions:\n{text}"));
     }
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .context("无法启动 Pi")?;
-    let _group = ProcessGroup(child.id().context("Pi 未启动")? as i32);
+    let (mut child, _group) = super::spawn_agent(&mut cmd).context("无法启动 Pi")?;
     let mut stdin = child.stdin.take().context("Pi 输入通道不可用")?;
     let mut stdout = BufReader::new(child.stdout.take().context("Pi 输出通道不可用")?);
     let mut buf = Vec::new();

@@ -7,6 +7,13 @@ mod hosts;
 pub use gateway::InstallRequest;
 pub use hosts::{ssh_hosts, valid_host};
 
+static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Suspend local reconnects while the installer replaces the bundled daemon.
+pub fn pause_for_update(updating: bool) {
+    UPDATING.store(updating, std::sync::atomic::Ordering::Release);
+}
+
 use helmr_protocol::{Command, MAX_FRAME, Request, Response, VERSION};
 use serde_json::{Value, json};
 use std::{
@@ -18,10 +25,35 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
     sync::{mpsc as channel, watch},
     time::{Duration, sleep, timeout},
 };
+
+#[cfg(unix)]
+pub type LocalStream = tokio::net::UnixStream;
+#[cfg(windows)]
+pub type LocalStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+pub async fn connect_local(home: &std::path::Path) -> io::Result<LocalStream> {
+    #[cfg(unix)]
+    return LocalStream::connect(home.join("core.sock")).await;
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let name = std::fs::read_to_string(home.join("core.pipe"))?;
+        if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::other("无效的后台管道名称"));
+        }
+        let pipe = format!(r"\\.\pipe\helmr-{name}");
+        for _ in 0..50 {
+            match ClientOptions::new().open(&pipe) {
+                Err(e) if e.raw_os_error() == Some(231) => sleep(Duration::from_millis(20)).await,
+                other => return other,
+            }
+        }
+        Err(io::Error::new(ErrorKind::TimedOut, "后台管道繁忙"))
+    }
+}
 
 pub enum Update {
     Connected,
@@ -70,6 +102,10 @@ impl Client {
                 let mut delay = 250;
                 let mut tried_start = false;
                 loop {
+                    if UPDATING.load(std::sync::atomic::Ordering::Acquire) {
+                        sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
                     let result = connect(&host, &mut tried_start, approval.take()).await;
                     let remote = !host.is_empty();
                     let error = match result {
@@ -135,7 +171,7 @@ impl Client {
 }
 
 enum Connection {
-    Ready(BufReader<UnixStream>, Option<String>),
+    Ready(BufReader<LocalStream>, Option<String>),
     NeedsInstall(InstallRequest),
 }
 
@@ -144,14 +180,15 @@ fn core_path() -> Option<PathBuf> {
         return Some(p.into());
     }
     let exe = std::env::current_exe().ok()?;
-    let sibling = exe.parent()?.join("helmr-core");
+    let name = format!("helmr-core{}", std::env::consts::EXE_SUFFIX);
+    let sibling = exe.parent()?.join(&name);
     if sibling.is_file() {
         return Some(sibling);
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
     ["release", "debug"]
         .into_iter()
-        .map(|mode| root.join(mode).join("helmr-core"))
+        .map(|mode| root.join(mode).join(&name))
         .find(|p| p.is_file())
 }
 
@@ -162,8 +199,7 @@ async fn connect(
 ) -> io::Result<Connection> {
     let (stream, token) = {
         let home = helmr_protocol::home().ok_or_else(|| io::Error::other("找不到用户目录"))?;
-        let path = home.join("core.sock");
-        let stream = match UnixStream::connect(&path).await {
+        let stream = match connect_local(&home).await {
             Err(e)
                 if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
                     && !*tried_start =>
@@ -172,6 +208,8 @@ async fn connect(
                 let bin = core_path()
                     .ok_or_else(|| io::Error::other("未找到 helmr-core，请先构建后台服务"))?;
                 let mut command = tokio::process::Command::new(bin);
+                #[cfg(windows)]
+                command.creation_flags(0x08000000);
                 command
                     .args(["daemon", "--detach"])
                     .stdin(Stdio::null())
@@ -183,18 +221,19 @@ async fn connect(
                 // Finder launches apps with a minimal PATH.
                 let mut paths: Vec<_> =
                     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+                #[cfg(unix)]
                 paths.extend([
                     PathBuf::from("/opt/homebrew/bin"),
                     PathBuf::from("/usr/local/bin"),
                 ]);
-                if let Some(user) = std::env::var_os("HOME") {
-                    paths.push(PathBuf::from(user).join(".local/bin"));
+                if let Some(user) = std::env::home_dir() {
+                    paths.push(user.join(".local/bin"));
                 }
                 if let Ok(path) = std::env::join_paths(paths) {
                     command.env("PATH", path);
                 }
                 command.status().await?;
-                UnixStream::connect(&path).await?
+                connect_local(&home).await?
             }
             other => other?,
         };
@@ -223,7 +262,7 @@ async fn connect(
 }
 
 async fn handshake(
-    socket: &mut BufReader<UnixStream>,
+    socket: &mut BufReader<LocalStream>,
     token: String,
     client: &str,
 ) -> io::Result<Option<String>> {
@@ -257,14 +296,14 @@ async fn handshake(
     Ok(version)
 }
 
-async fn write(socket: &mut BufReader<UnixStream>, req: &Request) -> io::Result<()> {
+async fn write(socket: &mut BufReader<LocalStream>, req: &Request) -> io::Result<()> {
     let mut data = serde_json::to_vec(req)?;
     data.push(b'\n');
     timeout(Duration::from_secs(5), socket.get_mut().write_all(&data)).await??;
     Ok(())
 }
 
-async fn read(socket: &mut BufReader<UnixStream>, buf: &mut Vec<u8>) -> io::Result<Value> {
+async fn read(socket: &mut BufReader<LocalStream>, buf: &mut Vec<u8>) -> io::Result<Value> {
     loop {
         let bytes = socket.fill_buf().await?;
         if bytes.is_empty() {
@@ -286,7 +325,7 @@ async fn read(socket: &mut BufReader<UnixStream>, buf: &mut Vec<u8>) -> io::Resu
 }
 
 async fn exchange(
-    mut socket: BufReader<UnixStream>,
+    mut socket: BufReader<LocalStream>,
     commands: &mut channel::Receiver<(Command, bool)>,
     post: &impl Fn(Update) -> bool,
 ) -> io::Result<()> {

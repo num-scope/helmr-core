@@ -97,9 +97,30 @@ pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const MAX_TEXT: usize = 64 * 1024;
 
 pub fn home() -> Option<PathBuf> {
-    std::env::var_os("HELMR_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config/helmr")))
+    if let Some(dir) = std::env::var_os("HELMR_HOME") {
+        return Some(dir.into());
+    }
+    #[cfg(windows)]
+    return std::env::var_os("LOCALAPPDATA")
+        .map(|p| PathBuf::from(p).join("NumScope").join("Helmr"));
+    #[cfg(unix)]
+    std::env::home_dir().map(|p| p.join(".config/helmr"))
+}
+
+/// Files in the user's application data directory inherit its ACL on Windows.
+pub fn private_file() -> std::fs::OpenOptions {
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+    file
+}
+
+pub fn open_input(path: impl AsRef<std::path::Path>) -> std::io::Result<std::fs::File> {
+    let mut file = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut file, libc::O_NONBLOCK);
+    file.read(true).open(path)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -149,6 +170,8 @@ pub enum Command {
     Status {},
     #[serde(rename = "core.stop")]
     Stop {},
+    #[serde(rename = "core.stop_if_idle")]
+    StopIfIdle {},
     #[serde(rename = "provider.list")]
     Providers {},
     #[serde(rename = "workspace.complete")]

@@ -25,7 +25,7 @@ impl InstallRequest {
 }
 
 pub(super) async fn open(
-    socket: &mut BufReader<UnixStream>,
+    socket: &mut BufReader<LocalStream>,
     host: &str,
     install: Option<String>,
 ) -> io::Result<Option<InstallRequest>> {

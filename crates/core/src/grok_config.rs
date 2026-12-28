@@ -2,7 +2,7 @@
 use crate::models::{read, valid_id};
 use helmr_protocol::{ModelOption, ModelSource};
 use serde::Deserialize;
-use std::{collections::BTreeMap, env, ffi::CString, path::PathBuf};
+use std::{collections::BTreeMap, env, path::PathBuf};
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -29,7 +29,7 @@ struct Endpoint {
 pub fn models() -> Result<Vec<ModelOption>, &'static str> {
     let home = env::var_os("GROK_HOME")
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|dir| PathBuf::from(dir).join(".grok")))
+        .or_else(|| std::env::home_dir().map(|p| p.join(".grok")))
         .filter(|p| p.is_absolute())
         .ok_or("无法定位 Grok 配置目录")?;
     let Some(data) = read(&home.join("config.toml"), 4 * 1024 * 1024)? else {
@@ -43,7 +43,7 @@ pub fn models() -> Result<Vec<ModelOption>, &'static str> {
     let allowed = models
         .allowed_models
         .iter()
-        .filter_map(|s| CString::new(s.as_str()).ok())
+        .filter_map(|s| globset::Glob::new(s).ok().map(|g| g.compile_matcher()))
         .collect::<Vec<_>>();
     for key in std::iter::once(&models.default).chain(&models.allowed_models) {
         if valid_id(key) && !key.contains(['*', '?', '[', ']']) {
@@ -59,12 +59,8 @@ pub fn models() -> Result<Vec<ModelOption>, &'static str> {
         {
             continue;
         }
-        let c_key = CString::new(key.as_str()).map_err(|_| "Grok 模型配置无效")?;
         if !models.allowed_models.is_empty()
-            && !allowed.iter().any(|pattern| {
-                // Both C strings are owned and terminated for the duration of fnmatch.
-                unsafe { libc::fnmatch(pattern.as_ptr(), c_key.as_ptr(), 0) == 0 }
-            })
+            && !allowed.iter().any(|pattern| pattern.is_match(&key))
         {
             continue;
         }
