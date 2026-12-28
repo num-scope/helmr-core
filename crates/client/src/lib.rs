@@ -175,11 +175,13 @@ enum Connection {
     NeedsInstall(InstallRequest),
 }
 
-fn core_path() -> Option<PathBuf> {
+/// Use the same backend for explicit daemon commands and on-demand startup.
+pub fn core_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("HELMR_CORE") {
         return Some(p.into());
     }
-    let exe = std::env::current_exe().ok()?;
+    // On macOS the launch path may be a symlink in the user's bin directory.
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     let name = format!("helmr-core{}", std::env::consts::EXE_SUFFIX);
     let sibling = exe.parent()?.join(&name);
     if sibling.is_file() {

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "helmrctl"
+name = "helmr"
 path = "src/main.rs"
 
 [dependencies]
