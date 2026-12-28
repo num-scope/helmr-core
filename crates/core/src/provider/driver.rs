@@ -43,7 +43,8 @@ pub(crate) const DRIVERS: &[Driver] = &[
         name: "Pi",
         transport: Transport::Pi,
         catalog: |_| crate::pi_config::models(),
-        permissions: &[],
+        // Older desktops automatically select "native" when it is advertised.
+        permissions: &["read-only", "on-request", "danger-full-access", "pi-native"],
         resume: true,
         questions: false,
     },
@@ -177,8 +178,9 @@ impl Driver {
                     && (next.settings.permission_mode.as_deref() != Some("native")
                         || s.settings.permission_mode == next.settings.permission_mode)
             }
-            Transport::AcpGrok => s.settings.permission_mode == next.settings.permission_mode,
-            Transport::Pi => true,
+            Transport::AcpGrok | Transport::Pi => {
+                s.settings.permission_mode == next.settings.permission_mode
+            }
         }
     }
     pub fn apply_defaults(&self, model: &ModelOption, settings: &mut helmr_protocol::RunSettings) {

@@ -597,10 +597,22 @@ fn pi_discovery_and_explicit_model_roundtrip() {
     };
     assert_eq!(providers(&mut c), 0);
     fs::write(&exe,r#"#!/bin/sh
+model=demo-model
+case " $* " in
+  *" --tools read,grep,find,ls "*) ;;
+  *" --tools read,grep,find,ls,edit,write,bash --extension "*)
+    model=demo-2
+    echo '{"type":"extension_ui_request","method":"notify","message":"helmr:approval-ready"}' ;;
+  *) exit 1 ;;
+esac
+: >> "$HELMR_HOME/pi.jsonl"
 while IFS= read -r line; do
 case "$line" in
   *set_model*) id=${line#*'"id":"'}; id=${id%%'"'*}; printf '{"id":"%s","type":"response","success":true,"data":{"provider":"demo","id":"demo-2"}}\n' "$id" ;;
-  *get_state*) echo '{"id":"init","type":"response","command":"get_state","success":true,"data":{"thinkingLevel":"high","model":{"provider":"demo","id":"demo-model"}}}' ;;
+  *get_state*) printf '{"id":"init","type":"response","command":"get_state","success":true,"data":{"sessionFile":"%s/pi.jsonl","thinkingLevel":"high","model":{"provider":"demo","id":"%s"}}}\n' "$HELMR_HOME" "$model" ;;
+  *extension_ui_response*)
+    case "$line" in *'"confirmed":false'*'"id":"ask"'*) echo '{"type":"agent_settled","aborted":false}' ;; *) exit 1 ;; esac ;;
+  *request-write*) echo '{"type":"extension_ui_request","id":"ask","method":"confirm","title":"Pi · write","message":"README.md"}' ;;
   *prompt*)
     echo '{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
     echo '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"HIDDEN"}}'
@@ -651,6 +663,37 @@ done
     c.call("message.send",json!({"op_id":"switch","session":s,"mode":"start","text":"another","turn":{"model":"demo-2","source":options["models"][1]["source"],"settings":{}}}));
     assert_eq!(c.event("turn.done")["outcome"], "completed");
     assert_eq!(c.snapshot(&s)["info"]["model"], "demo-2");
+    c.call(
+        "session.permission",
+        json!({"session":s,"op_id":"guard","mode":"on-request"}),
+    );
+    loop {
+        let status = c.event("session.status");
+        if status["settings"]["permission_mode"] == "on-request" && status["status"] != "working" {
+            assert_eq!(status["status"], "idle");
+            break;
+        }
+    }
+    let turn = c.send(&s, "guarded", "request-write");
+    let approval = loop {
+        let item = c.event("item.upsert")["item"].clone();
+        assert_ne!(item["kind"], "error", "{item}");
+        if item["kind"] == "approval" {
+            break item;
+        }
+    };
+    assert!(
+        approval["meta"]["detail"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("README.md")
+    );
+    c.call(
+        "approval.answer",
+        json!({"op_id":"reject","session":s,"turn_id":turn["turn_id"],
+        "action_id":approval["meta"]["action_id"],"decision":"decline"}),
+    );
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
     assert_eq!(fs::read_to_string(settings).unwrap(), initial);
     fs::remove_file(exe).unwrap();
     assert_eq!(providers(&mut c), 0);

@@ -5,6 +5,8 @@ use anyhow::{Context, Result, ensure};
 use helmr_protocol::{Kind, MAX_TEXT, State, Summary};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
+    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -34,6 +36,18 @@ fn visible(message: &Value) -> String {
         .join("")
 }
 
+fn dialog(event: &Value) -> bool {
+    event["type"] == "extension_ui_request"
+        && matches!(
+            event["method"].as_str(),
+            Some("confirm" | "input" | "select" | "editor")
+        )
+}
+
+fn cancel(request: &Value) -> Value {
+    json!({"type":"extension_ui_response","id":request,"cancelled":true})
+}
+
 async fn rpc(
     stdin: &mut tokio::process::ChildStdin,
     stdout: &mut BufReader<tokio::process::ChildStdout>,
@@ -45,6 +59,11 @@ async fn rpc(
         loop {
             let line = bounded_frame(stdout, buf, RPC_FRAME).await?;
             let mut reply: Value = serde_json::from_slice(&line)?;
+            // No turn is available to own an interactive prompt during setup.
+            if dialog(&reply) {
+                write(stdin, cancel(&reply["id"])).await?;
+                continue;
+            }
             if reply["type"] == "response" && reply["id"] == msg["id"] {
                 ensure!(reply["success"] == true, "Pi 未能应用所选配置，未发送消息");
                 return Ok(reply["data"].take());
@@ -55,25 +74,31 @@ async fn rpc(
     .context("Pi 应用配置超时")?
 }
 
-fn command(path: &Path, cwd: &Path) -> Result<Command> {
+fn command(path: &Path, cwd: &Path, mode: &str) -> Result<Command> {
     let mut cmd = Command::new(path);
-    cmd.current_dir(cwd).args([
-        "--mode",
-        "rpc",
-        "--no-extensions",
-        "--no-mcp",
-        "--no-approve",
-        "--offline",
-        "--tools",
-        "read,grep,find,ls",
-    ]);
+    cmd.current_dir(cwd).args(["--mode", "rpc", "--offline"]);
+    if mode != "pi-native" {
+        let tools = match mode {
+            "read-only" => "read,grep,find,ls",
+            "on-request" | "danger-full-access" => "read,grep,find,ls,edit,write,bash",
+            _ => anyhow::bail!("Pi 不支持此权限模式"),
+        };
+        cmd.args([
+            "--no-extensions",
+            "--no-mcp",
+            "--no-approve",
+            "--tools",
+            tools,
+        ]);
+    }
     // GUI launches may not inherit the directory of the Node interpreter.
     cmd.env("PATH", std::env::join_paths(crate::agent_dirs(true))?);
     Ok(cmd)
 }
 
 pub(super) async fn commands(path: &Path, cwd: &Path) -> Result<Value> {
-    let mut server = super::AppServer::launch(command(path, cwd)?.arg("--no-session"))?;
+    let mut server =
+        super::AppServer::launch(command(path, cwd, "read-only")?.arg("--no-session"))?;
     let mut data = rpc(
         &mut server.stdin,
         &mut server.stdout,
@@ -99,7 +124,25 @@ pub(super) async fn run(
         .context("Pi 未指定供应商")?
         .model_provider;
     let mut model = summary.model.context("Pi 未指定模型")?;
-    let mut cmd = command(&path, Path::new(&summary.cwd))?;
+    // Sessions created before Pi supported permission selection were read-only.
+    let mode = summary
+        .settings
+        .permission_mode
+        .as_deref()
+        .unwrap_or("read-only");
+    let mut cmd = command(&path, Path::new(&summary.cwd), mode)?;
+    // Keep the extension available for the entire child lifetime, including reloads.
+    let guard;
+    if mode == "on-request" {
+        guard = tempfile::Builder::new()
+            .prefix("helmr-pi-")
+            .suffix(".mjs")
+            .tempfile()?;
+        guard
+            .as_file()
+            .write_all(include_bytes!("pi-approval.mjs"))?;
+        cmd.arg("--extension").arg(guard.path());
+    }
     if let Some(file) = &resume {
         let path = Path::new(file);
         ensure!(
@@ -122,6 +165,22 @@ pub(super) async fn run(
     let mut stdin = child.stdin.take().context("Pi 输入通道不可用")?;
     let mut stdout = BufReader::new(child.stdout.take().context("Pi 输出通道不可用")?);
     let mut buf = Vec::new();
+    if mode == "on-request" {
+        // Pi may still start if an extension fails to load. Never send it a prompt then.
+        let line = timeout(
+            Duration::from_secs(15),
+            bounded_frame(&mut stdout, &mut buf, RPC_FRAME),
+        )
+        .await
+        .context("Pi 审批扩展未响应，未发送消息")??;
+        let ready: Value = serde_json::from_slice(&line)?;
+        ensure!(
+            ready["type"] == "extension_ui_request"
+                && ready["method"] == "notify"
+                && ready["message"] == "helmr:approval-ready",
+            "Pi 未加载审批扩展，未发送消息"
+        );
+    }
     let state = rpc(
         &mut stdin,
         &mut stdout,
@@ -180,7 +239,8 @@ pub(super) async fn run(
     let mut interrupted = false;
     let mut failed = false;
     let mut message = id();
-    let mut calls = std::collections::HashMap::new();
+    let mut calls = HashMap::new();
+    let mut approvals = HashMap::<String, Value>::new();
     loop {
         let line = tokio::select! {
             cmd=rx.recv()=>{
@@ -213,6 +273,16 @@ pub(super) async fn run(
                     Some(Input::Interrupt) if active=>{
                         interrupted=true;
                         write(&mut stdin,json!({"type":"abort","id":id()})).await?;
+                        for (action, request) in approvals.drain() {
+                            write(&mut stdin, cancel(&request)).await?;
+                            sink.emit(Output::Resolved(action)).await?;
+                        }
+                    },
+                    Some(Input::Answer(action, answer))=>{
+                        if let Some(request) = approvals.remove(&action) {
+                            write(&mut stdin, json!({"type":"extension_ui_response",
+                                "id":request,"confirmed":answer=="accept" && !interrupted})).await?;
+                        }
                     },
                     _=>{}
                 }
@@ -220,10 +290,34 @@ pub(super) async fn run(
             }
             line=bounded_frame(&mut stdout,&mut buf,RPC_FRAME)=>line.context("Pi 连接已断开")?,
         };
+        let event: Value = serde_json::from_slice(&line).context("Pi RPC 消息格式错误")?;
+        if dialog(&event) {
+            let request = &event["id"];
+            if active
+                && !interrupted
+                && event["method"] == "confirm"
+                && request.is_string()
+                && !approvals.values().any(|id| id == request)
+                && matches!(mode, "on-request" | "pi-native")
+                && line.len() <= MAX_TEXT * 4
+            {
+                let action = id();
+                approvals.insert(action.clone(), request.clone());
+                let title = event["title"].as_str().unwrap_or("Pi");
+                let message = event["message"].as_str().unwrap_or_default();
+                let detail = json!({"reason":format!("{title}\n{message}"),"cwd":summary.cwd});
+                sink.emit(Output::Item(
+                    action, Kind::Approval, State::Pending, String::new(),
+                    json!({"method":"session/request_permission","options":["accept","decline"],"detail":detail}),
+                )).await?;
+            } else {
+                write(&mut stdin, cancel(request)).await?;
+            }
+            continue;
+        }
         if !active {
             continue;
         }
-        let event: Value = serde_json::from_slice(&line).context("Pi RPC 消息格式错误")?;
         let kind = event["type"].as_str().unwrap_or("");
         let msg = &event["message"];
         match kind {
@@ -319,6 +413,9 @@ pub(super) async fn run(
             _ => continue,
         }
         active = false;
+        for (action, _) in approvals.drain() {
+            sink.emit(Output::Resolved(action)).await?;
+        }
         let outcome = if interrupted {
             Output::End("interrupted".into(), None)
         } else if failed {
