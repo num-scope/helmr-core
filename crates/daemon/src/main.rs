@@ -13,19 +13,15 @@ use tokio::{task::JoinSet, time::timeout};
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
-use std::{
-    env,
-    process::{Command, Stdio},
-    time::Duration,
-};
+use std::{env, time::Duration};
 
 #[cfg(unix)]
 use std::os::unix::{
     fs::{MetadataExt, OpenOptionsExt},
     process::CommandExt,
 };
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
@@ -55,20 +51,23 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     if flags.iter().any(|f| f == "--detach") {
-        let mut command = Command::new(env::current_exe()?);
         #[cfg(unix)]
-        command.process_group(0);
-        #[cfg(windows)]
-        command.creation_flags(0x08000000 | 0x00000200);
-        let mut child = command
+        let mut child = Command::new(env::current_exe()?)
+            .process_group(0)
             .arg("daemon")
             .args(flags.iter().filter(|f| *f != "--detach"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        #[cfg(windows)]
+        let child = local::spawn_detached(flags.iter().any(|f| f == "--fake"))?;
         for _ in 0..100 {
-            if child.try_wait()?.is_some() {
+            #[cfg(unix)]
+            let exited = child.try_wait()?.is_some();
+            #[cfg(windows)]
+            let exited = local::exited(&child)?;
+            if exited {
                 bail!("daemon failed to start; run in foreground for details");
             }
             if runtime.block_on(helmr_client::connect_local(&home)).is_ok() {

@@ -1,7 +1,71 @@
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+
+#[cfg(windows)]
+pub fn spawn_detached(fake: bool) -> io::Result<OwnedHandle> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION,
+        STARTUPINFOW,
+    };
+
+    let exe: Vec<_> = std::env::current_exe()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let args = if fake {
+        "helmr-core daemon --fake"
+    } else {
+        "helmr-core daemon"
+    };
+    let mut line: Vec<_> = args.encode_utf16().chain([0]).collect();
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // Redirecting stdio alone leaves inherited CLI pipes open until the daemon exits.
+    // SAFETY: Both strings are NUL-terminated, the command line is writable, and
+    // on success we take ownership of both handles returned by CreateProcessW.
+    unsafe {
+        if CreateProcessW(
+            exe.as_ptr(),
+            line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            ptr::null(),
+            ptr::null(),
+            &startup,
+            &mut process,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        drop(OwnedHandle::from_raw_handle(process.hThread));
+        Ok(OwnedHandle::from_raw_handle(process.hProcess))
+    }
+}
+
+#[cfg(windows)]
+pub fn exited(child: &OwnedHandle) -> io::Result<bool> {
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::WaitForSingleObject,
+    };
+    // SAFETY: The process handle stays open for the duration of the poll.
+    match unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
 
 #[cfg(unix)]
 type Connection = tokio::net::UnixStream;
