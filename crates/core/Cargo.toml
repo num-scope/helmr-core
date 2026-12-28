@@ -12,6 +12,7 @@ base64 = "0.23"
 ignore = "0.4"
 globset = "0.4"
 libc = "0.2"
+nucleo-matcher = { version = "0.3", default-features = false, features = ["unicode-casefold", "unicode-normalization"] }
 serde.workspace = true
 serde_json.workspace = true
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }

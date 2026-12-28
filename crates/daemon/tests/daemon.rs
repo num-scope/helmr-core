@@ -727,6 +727,34 @@ done
 }
 
 #[test]
+fn completions_index_respects_ignores_and_supports_fuzzy_paths() {
+    let mut d = Daemon::new();
+    d.start();
+    let mut client = d.connect();
+    let root = d.home.join("project");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+    fs::write(root.join("src/ignored.rs"), "").unwrap();
+    fs::write(root.join("src/chat.rs"), "").unwrap();
+    let mut complete = |source| {
+        client.call("workspace.complete", json!({"cwd":root,"source":source}))["files"]["paths"]
+            .clone()
+    };
+    assert_eq!(
+        complete(json!({"kind":"files","query":"","index":true})),
+        json!(["src/", ".gitignore", "src/chat.rs"])
+    );
+    assert_eq!(
+        complete(json!({"kind":"files","query":"sCht","index":true})),
+        json!(["src/chat.rs"])
+    );
+    assert_eq!(
+        complete(json!({"kind":"files","query":"src"})),
+        json!(["src/chat.rs"])
+    );
+}
+
+#[test]
 fn workspace_is_versioned_shared_and_durable() {
     let mut d = Daemon::new();
     d.start();

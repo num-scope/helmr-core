@@ -1,5 +1,9 @@
 use super::*;
 use helmr_protocol::{AgentCommand, CompletionSource, Completions};
+use nucleo_matcher::{
+    Config, Matcher, Utf32Str,
+    pattern::{Atom, AtomKind, CaseMatching, Normalization},
+};
 use std::{
     collections::BinaryHeap,
     path::Path,
@@ -53,11 +57,11 @@ async fn load(cwd: String, source: CompletionSource, mut advertised: Vec<AgentCo
         return Err(invalid("项目目录不可用"));
     }
     let result = match source {
-        CompletionSource::Files { query } => {
+        CompletionSource::Files { query, index } => {
             if query.len() > 4096 {
                 return Err(invalid("路径过长"));
             }
-            tokio::task::spawn_blocking(move || files(&cwd, &query))
+            tokio::task::spawn_blocking(move || files(&cwd, &query, index))
                 .await
                 .map_err(|_| failure("search_failed", "无法搜索项目文件"))?
         }
@@ -91,9 +95,20 @@ async fn load(cwd: String, source: CompletionSource, mut advertised: Vec<AgentCo
     Ok(json!(result))
 }
 
-fn files(cwd: &str, query: &str) -> Completions {
-    const LIMIT: usize = 60;
-    let query = query.trim_start_matches("./").to_lowercase();
+fn files(cwd: &str, query: &str, index: bool) -> Completions {
+    let query = query.trim_start_matches("./");
+    let listing = index && query.is_empty();
+    let limit = if listing { 8192 } else { 60 };
+    let mut bytes = 0;
+    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+    let pattern = Atom::new(
+        query,
+        CaseMatching::Ignore,
+        Normalization::Smart,
+        AtomKind::Fuzzy,
+        false,
+    );
+    let mut buf = Vec::new();
     let mut matches = BinaryHeap::new();
     let mut truncated = false;
     let start = Instant::now();
@@ -118,7 +133,10 @@ fn files(cwd: &str, query: &str) -> Completions {
             break;
         }
         let Ok(entry) = entry else { continue };
-        if !entry.file_type().is_some_and(|ty| ty.is_file()) {
+        let Some(ty) = entry.file_type() else {
+            continue;
+        };
+        if entry.depth() == 0 || !(ty.is_file() || index && ty.is_dir()) {
             continue;
         }
         let Some(path) = entry.path().strip_prefix(cwd).ok().and_then(Path::to_str) else {
@@ -127,19 +145,36 @@ fn files(cwd: &str, query: &str) -> Completions {
         if path.contains(char::is_control) || path.len() > 4096 {
             continue;
         }
-        let folded = path.to_lowercase();
-        if !folded.contains(&query) {
-            continue;
+        let mut path = if cfg!(windows) {
+            path.replace('\\', "/")
+        } else {
+            path.to_owned()
+        };
+        if ty.is_dir() {
+            path.push('/');
         }
-        let name = folded.rsplit('/').next().unwrap();
+        if listing {
+            bytes += path.len();
+            if bytes > 512 * 1024 || matches.len() == limit {
+                truncated = true;
+                break;
+            }
+        }
+        let score = if query.is_empty() {
+            0
+        } else if let Some(score) = pattern.score(Utf32Str::new(&path, &mut buf), &mut matcher) {
+            score
+        } else {
+            continue;
+        };
         let rank = (
-            !name.starts_with(&query),
-            !name.contains(&query),
-            !folded.starts_with(&query),
+            std::cmp::Reverse(score),
+            path.trim_end_matches('/').matches('/').count(),
+            !ty.is_dir(),
             path.len(),
         );
-        matches.push((rank, path.to_string()));
-        if matches.len() > LIMIT {
+        matches.push((rank, path));
+        if matches.len() > limit {
             matches.pop();
             truncated = true;
         }

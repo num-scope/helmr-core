@@ -135,6 +135,9 @@ pub struct Request {
 pub enum CompletionSource {
     Files {
         query: String,
+        /// Include directories and return a bounded index for an empty query.
+        #[serde(default)]
+        index: bool,
     },
     Agent {
         provider: String,
