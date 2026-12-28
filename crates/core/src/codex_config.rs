@@ -69,7 +69,15 @@ impl Entry {
         for level in &self.supported_reasoning_levels {
             if matches!(
                 level.effort.as_str(),
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+                "none"
+                    | "minimal"
+                    | "low"
+                    | "medium"
+                    | "high"
+                    | "xhigh"
+                    | "max"
+                    | "ultra"
+                    | "persistent"
             ) && !options.effort_levels.contains(&level.effort)
             {
                 options.effort_levels.push(level.effort.clone());

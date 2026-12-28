@@ -143,6 +143,8 @@ pub enum CompletionSource {
         provider: String,
         profile: Option<String>,
         session: Option<String>,
+        #[serde(default)]
+        extended: bool,
     },
 }
 

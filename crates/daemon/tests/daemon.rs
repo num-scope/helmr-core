@@ -318,7 +318,7 @@ name = "Review"
     .unwrap();
     fs::write(
         daemon.home.join("catalog.json"),
-        r#"{"models":[{"slug":"test-model","supported_reasoning_levels":[{"effort":"high"}],"service_tiers":[{"id":"priority"}]},{"slug":"hidden","visibility":"hide"}]}"#,
+        r#"{"models":[{"slug":"test-model","supported_reasoning_levels":[{"effort":"high"},{"effort":"persistent"}],"service_tiers":[{"id":"priority"}]},{"slug":"hidden","visibility":"hide"}]}"#,
     )
     .unwrap();
     fs::write(&exe,r##"#!/bin/sh
@@ -361,8 +361,13 @@ case "$line" in *'"type":"uncommittedChanges"'*) ;; *) exit 1 ;; esac
 echo '{"id":4,"result":{"turn":{"id":"r"}}}'
 echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"r","item":{"type":"exitedReviewMode","id":"review","review":"No findings"}}}'
 echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"r","status":"completed"}}}'
+expect '"thread/compact/start"'
+echo '{"id":5,"result":{}}'
+echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"compact"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"compact","status":"completed"}}}'
 expect '"turn/start"'
-echo '{"id":5,"result":{"turn":{"id":"t2"}}}'
+case "$line" in *'"effort":"persistent"'*) ;; *) exit 1 ;; esac
+echo '{"id":6,"result":{"turn":{"id":"t2"}}}'
 expect '"turn/interrupt"'
 echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t2","status":"interrupted"}}}'
 read -r line
@@ -377,6 +382,10 @@ read -r line
     assert_eq!(list[0]["current"], true);
     assert_eq!(list[1]["id"], "test-model");
     assert_eq!(list[1]["source"]["profile"], "review");
+    assert_eq!(
+        list[1]["controls"]["effort_levels"],
+        json!(["high", "persistent"])
+    );
     assert!(!models.to_string().contains("private-fixture"));
     assert!(!daemon.home.join("started").exists());
     assert_eq!(fs::read_to_string(&cfg).unwrap(), base);
@@ -465,7 +474,14 @@ read -r line
             .iter()
             .any(|i| i["kind"] == "assistant" && i["text"] == "No findings")
     );
-    let turn = c.send(&s, "second", "stop");
+    c.send(&s, "compact", "/compact");
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    let mut persistent = options;
+    persistent["settings"]["effort"] = json!("persistent");
+    let turn = c.call(
+        "message.send",
+        json!({"session":s,"mode":"start","op_id":"second","text":"stop","turn":persistent}),
+    );
     c.call(
         "run.interrupt",
         json!({"session":s,"turn_id":turn["turn_id"],"op_id":"interrupt"}),

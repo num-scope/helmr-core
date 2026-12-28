@@ -44,7 +44,7 @@ impl AppServer {
     }
 }
 
-pub(super) async fn skills(
+pub(super) async fn catalog(
     path: PathBuf,
     cwd: &std::path::Path,
     profile: Option<&str>,
@@ -161,7 +161,9 @@ pub(super) async fn run(
     let mut turn = None::<String>;
     let mut interrupt = false;
     let mut requests = HashMap::<String, (Value, bool)>::new();
-    let mut starting = false;
+    let mut starting = None;
+    let mut compacting = false;
+    let mut continuing = false;
     let mut number = 2u64;
     loop {
         if interrupt && let Some(current) = &turn {
@@ -187,7 +189,10 @@ pub(super) async fn run(
             Next::Command(cmd) => {
                 match cmd {
                     Some(Input::Start(text, paths, options)) => {
-                        ensure!(!starting && turn.is_none(), "overlapping Codex turns");
+                        ensure!(
+                            starting.is_none() && turn.is_none(),
+                            "overlapping Codex turns"
+                        );
                         let reset_tier = options.as_ref().is_some_and(|opt| {
                             settings.service_tier.is_some() && opt.settings.service_tier.is_none()
                         });
@@ -195,8 +200,18 @@ pub(super) async fn run(
                             model = Some(options.model);
                             settings = options.settings;
                         }
-                        starting = true;
                         number += 1;
+                        starting = Some(number);
+                        if text.trim() == "/compact" {
+                            compacting = true;
+                            write(
+                                &mut stdin,
+                                json!({"id":number,"method":"thread/compact/start",
+                                "params":{"threadId":thread}}),
+                            )
+                            .await?;
+                            continue;
+                        }
                         if let Some(instructions) = review(&text) {
                             let target = if instructions.is_empty() {
                                 json!({"type":"uncommittedChanges"})
@@ -235,7 +250,7 @@ pub(super) async fn run(
                         .await?;
                     }
                     Some(Input::Interrupt) => {
-                        if starting || turn.is_some() {
+                        if starting.is_some() || turn.is_some() {
                             interrupt = true;
                         }
                     }
@@ -255,18 +270,41 @@ pub(super) async fn run(
             }
         };
         let msg: Value = serde_json::from_slice(&line).context("invalid Codex frame")?;
+        if compacting
+            && msg.get("method").is_none()
+            && starting.is_some()
+            && msg["id"].as_u64() == starting
+        {
+            // An empty acknowledgement is followed by actual turn notifications.
+            if let Some(error) = msg.get("error") {
+                compacting = false;
+                starting = None;
+                interrupt = false;
+                let message = error["message"].as_str().unwrap_or("Codex 未能压缩上下文");
+                sink.emit(Output::Item(
+                    id(),
+                    Kind::Error,
+                    State::Failed,
+                    super::limited(message, 512),
+                    json!({}),
+                ))
+                .await?;
+                sink.emit(Output::End("interrupted", None)).await?;
+            }
+            continue;
+        }
         if msg.get("error").is_some() {
             bail!("Codex rejected request");
         }
         let Some(method) = msg["method"].as_str() else {
-            if starting && msg["id"] == number {
+            if starting.is_some() && msg["id"].as_u64() == starting {
                 turn = Some(
                     msg["result"]["turn"]["id"]
                         .as_str()
                         .context("missing turn id")?
                         .into(),
                 );
-                starting = false;
+                starting = None;
             }
             continue;
         };
@@ -320,9 +358,13 @@ pub(super) async fn run(
             }
             continue;
         }
-        if method == "turn/started" && starting {
+        if method == "turn/started" && turn.is_none() {
+            if starting.is_none() {
+                continuing = true;
+                sink.emit(Output::Continuation).await?;
+            }
             turn = p["turn"]["id"].as_str().map(String::from);
-            starting = false;
+            starting = None;
         }
         let Some(current) = turn.as_deref() else {
             continue;
@@ -331,8 +373,34 @@ pub(super) async fn run(
             let (outcome, error) = match p["turn"]["status"].as_str() {
                 Some("completed") => ("completed", None),
                 Some("interrupted") => ("interrupted", None),
+                _ if continuing || compacting => {
+                    let reason = p["turn"]["error"]["message"]
+                        .as_str()
+                        .unwrap_or("操作未完成，请检查 Codex 配置");
+                    sink.emit(Output::Item(
+                        id(),
+                        Kind::Error,
+                        State::Failed,
+                        super::limited(reason, 512),
+                        json!({}),
+                    ))
+                    .await?;
+                    ("interrupted", None)
+                }
                 _ => ("failed", Some("Codex turn failed".into())),
             };
+            if compacting && outcome == "completed" {
+                sink.emit(Output::Item(
+                    id(),
+                    Kind::Notice,
+                    State::Done,
+                    "上下文已压缩，聊天记录已保留".into(),
+                    json!({}),
+                ))
+                .await?;
+            }
+            compacting = false;
+            continuing = false;
             turn = None;
             interrupt = false;
             requests.clear();

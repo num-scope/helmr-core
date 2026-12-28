@@ -338,6 +338,20 @@ impl Journal {
         }));
     }
 
+    pub fn start_continuation(&mut self) {
+        self.stopping = false;
+        self.info.summary.active_turn_id = Some(id());
+        self.turn_started_at = Some(now());
+        self.put(
+            id(),
+            Kind::Notice,
+            State::Done,
+            "Codex 正在继续执行任务".into(),
+            json!({}),
+        );
+        self.status(Status::Working);
+    }
+
     pub fn start_message(&mut self, item_id: String, text: String, files: &[String]) -> String {
         let turn = id();
         self.stopping = false;

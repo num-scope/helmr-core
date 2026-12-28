@@ -68,6 +68,7 @@ async fn load(cwd: String, source: CompletionSource, mut advertised: Vec<AgentCo
         CompletionSource::Agent {
             provider: agent,
             profile,
+            extended,
             ..
         } => {
             let driver = provider::driver(&agent).ok_or_else(unsupported)?;
@@ -80,16 +81,20 @@ async fn load(cwd: String, source: CompletionSource, mut advertised: Vec<AgentCo
             let discovered = result
                 .map_err(|_| failure("timeout", "读取智能体命令超时"))?
                 .map_err(|_| failure("unavailable", "无法读取智能体命令和技能"));
-            if advertised.is_empty() {
-                Completions::Commands(discovered?)
+            let mut commands = if advertised.is_empty() {
+                discovered?
             } else {
                 let mut commands = discovered.unwrap_or_default();
                 commands.append(&mut advertised);
                 commands.sort_by(|a, b| a.invocation.cmp(&b.invocation));
                 commands.dedup_by(|a, b| a.invocation == b.invocation);
-                commands.sort_by_key(|c| c.skill);
-                Completions::Commands(commands)
+                commands
+            };
+            if agent == "codex" && !extended {
+                commands.retain(|c| c.skill || c.invocation == "/review");
             }
+            commands.sort_by_key(|c| c.skill);
+            Completions::Commands(commands)
         }
     };
     Ok(json!(result))

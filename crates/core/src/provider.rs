@@ -27,6 +27,7 @@ pub enum Input {
 }
 
 pub enum Output {
+    Continuation,
     Commands(Vec<helmr_protocol::AgentCommand>),
     Ready(String),
     Delta(String, Kind, String),

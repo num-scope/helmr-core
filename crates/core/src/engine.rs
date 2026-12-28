@@ -301,7 +301,9 @@ impl Engine {
                 if self.fake {
                     providers.push(json!({"id":"fake","name":"Fake","available":true,"capabilities":provider::capabilities("fake")}));
                 }
-                Ok(json!({"providers":providers,"completions":true}))
+                Ok(
+                    json!({"providers":providers,"completions":true,"codex_commands":true}),
+                )
             }
             Command::Operation { op_id } => Ok(self.operations.get(&op_id).map_or(
                 json!({"status":"not_found"}),
@@ -578,6 +580,14 @@ impl Engine {
                         return Ok(Err(unsupported()));
                     }
                     if j.info.summary.provider == "codex"
+                        && text.trim() == "/compact"
+                        && (mode != "start" || !attachments.is_empty() || options.is_some())
+                    {
+                        return Ok(Err(invalid(
+                            "请在空闲对话中单独发送 /compact，不附带附件或模型设置",
+                        )));
+                    }
+                    if j.info.summary.provider == "codex"
                         && provider::review(&text).is_some()
                         && (!attachments.is_empty() || options.is_some())
                     {
@@ -753,6 +763,12 @@ impl Engine {
         let j = self.sessions.get_mut(key).unwrap();
         let mut next = None;
         match output {
+            Output::Continuation => {
+                if j.info.summary.status != Status::Idle {
+                    return Ok(());
+                }
+                j.start_continuation();
+            }
             Output::Commands(commands) => {
                 if let Some(runtime) = self.runtimes.get_mut(key) {
                     runtime.available = commands;

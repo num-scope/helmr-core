@@ -104,17 +104,21 @@ impl Driver {
         profile: Option<&str>,
     ) -> anyhow::Result<Vec<AgentCommand>> {
         let data = match self.transport {
-            Transport::Codex => codex::skills(path, cwd, profile).await?,
+            Transport::Codex => codex::catalog(path, cwd, profile).await?,
             Transport::Pi => pi::commands(&path, cwd).await?,
             Transport::AcpGrok => grok::skills(path, cwd).await?,
         };
         let mut commands = Vec::new();
         if self.transport == Transport::Codex {
-            commands.push(AgentCommand {
-                invocation: "/review".into(),
-                description: "审查未提交的改动，或在命令后指定审查要求".into(),
-                skill: false,
-            });
+            let mut add = |name: &str, description: &str| {
+                commands.push(AgentCommand {
+                    invocation: name.into(),
+                    description: description.into(),
+                    skill: false,
+                })
+            };
+            add("/review", "审查未提交的改动，或在命令后指定审查要求");
+            add("/compact", "压缩当前对话的上下文，保留聊天记录");
         }
         let mut seen = std::collections::HashSet::new();
         for entry in data
@@ -152,6 +156,7 @@ impl Driver {
             resume: self.resume,
             instructions: true,
             model_pick: true,
+            slash_commands: true,
             turn_options: true,
             images: true,
             permission_modes: self.permissions.iter().map(|s| s.to_string()).collect(),
