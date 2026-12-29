@@ -19,7 +19,6 @@ pub(crate) struct Driver {
     pub catalog: fn(Option<&str>) -> Result<Vec<ModelOption>, &'static str>,
     permissions: &'static [&'static str],
     resume: bool,
-    questions: bool,
 }
 
 pub(crate) const DRIVERS: &[Driver] = &[
@@ -36,7 +35,6 @@ pub(crate) const DRIVERS: &[Driver] = &[
             "native",
         ],
         resume: true,
-        questions: true,
     },
     Driver {
         id: "pi",
@@ -46,7 +44,6 @@ pub(crate) const DRIVERS: &[Driver] = &[
         // Older desktops automatically select "native" when it is advertised.
         permissions: &["read-only", "on-request", "danger-full-access", "pi-native"],
         resume: true,
-        questions: false,
     },
     Driver {
         id: "grok",
@@ -55,7 +52,6 @@ pub(crate) const DRIVERS: &[Driver] = &[
         catalog: |_| crate::grok_config::models(),
         permissions: &["on-request", "auto", "always-approve", "native"],
         resume: true,
-        questions: false,
     },
 ];
 
@@ -160,7 +156,7 @@ impl Driver {
             steer: matches!(self.transport, Transport::Codex | Transport::Pi),
             queue: true,
             approvals: !self.permissions.is_empty(),
-            questions: self.questions,
+            questions: true,
             resume: self.resume,
             instructions: true,
             model_pick: true,

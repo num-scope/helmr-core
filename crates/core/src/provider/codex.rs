@@ -521,6 +521,7 @@ pub(super) async fn run(
                 && p["threadId"] == thread
                 && turn.as_deref().is_some_and(|t| p["turnId"] == t)
                 && p.to_string().len() <= MAX_TEXT
+                && (!question || super::valid_questions(&p["questions"]))
             {
                 let key = id();
                 requests.insert(key.clone(), (msg["id"].clone(), question));
@@ -532,6 +533,7 @@ pub(super) async fn run(
                 let mut meta = json!({"method":method,"detail":p});
                 if question {
                     meta["questions"] = p["questions"].clone();
+                    meta["blocking"] = json!(p["isBlocking"] != false);
                 } else {
                     meta["options"] = json!(["accept", "decline"]);
                 }

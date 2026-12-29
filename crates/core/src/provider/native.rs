@@ -212,10 +212,16 @@ pub(super) fn codex_messages(turns: &[Value]) -> Vec<(Kind, String)> {
                     .collect::<Vec<_>>();
                 (Kind::User, blocks.join("\n"))
             }
-            Some("agentMessage") => (
-                Kind::Assistant,
-                item["text"].as_str().unwrap_or_default().into(),
-            ),
+            Some("agentMessage") => {
+                let mut lines = vec![item["text"].as_str().unwrap_or_default().to_owned()];
+                for q in super::items::message_questions(item) {
+                    lines.push(q["question"].as_str().unwrap().to_owned());
+                    for option in q["options"].as_array().into_iter().flatten() {
+                        lines.push(format!("- {}", option["label"].as_str().unwrap()));
+                    }
+                }
+                (Kind::Assistant, lines.join("\n").trim().to_owned())
+            }
             _ => continue,
         };
         if !text.trim().is_empty() {

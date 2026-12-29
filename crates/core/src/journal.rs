@@ -360,16 +360,16 @@ impl Journal {
     }
 
     pub fn status(&mut self, status: Status) {
-        let pending = self
-            .items
-            .iter()
-            .filter(|i| i.state == State::Pending)
-            .count();
-        self.info.summary.pending_count = pending;
-        self.info.summary.status = if pending > 0 { Status::Blocked } else { status };
+        let mut pending = self.items.iter().filter(|i| i.state == State::Pending);
+        self.info.summary.pending_count = pending.clone().count();
+        self.info.summary.status = if pending.any(|i| i.meta["blocking"] != false) {
+            Status::Blocked
+        } else {
+            status
+        };
         self.emit("session.status", json!({
             "status":self.info.summary.status,"active_turn_id":self.info.summary.active_turn_id,
-            "pending_count":pending,"capabilities":self.info.capabilities,"model":self.info.summary.model,
+            "pending_count":self.info.summary.pending_count,"capabilities":self.info.capabilities,"model":self.info.summary.model,
             "model_source":self.info.summary.model_source, "settings":self.info.summary.settings
         }));
     }

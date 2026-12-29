@@ -172,6 +172,27 @@ async fn fake(sink: &Sink, mut rx: mpsc::Receiver<Input>) -> Result<()> {
     Ok(())
 }
 
+// Every pending form must be answerable using one distinct key per question.
+fn valid_questions(questions: &Value) -> bool {
+    let Some(list) = questions.as_array() else {
+        return false;
+    };
+    let mut ids = std::collections::HashSet::new();
+    !list.is_empty()
+        && list.iter().all(|q| {
+            q["id"]
+                .as_str()
+                .is_some_and(|k| !k.trim().is_empty() && ids.insert(k))
+                && q["question"].as_str().is_some_and(|s| !s.trim().is_empty())
+                && (q["options"].is_null()
+                    || q["options"].as_array().is_some_and(|options| {
+                        options
+                            .iter()
+                            .all(|o| o["label"].as_str().is_some_and(|s| !s.trim().is_empty()))
+                    }))
+        })
+}
+
 async fn write(stdin: &mut ChildStdin, msg: Value) -> Result<()> {
     let mut line = serde_json::to_vec(&msg)?;
     line.push(b'\n');

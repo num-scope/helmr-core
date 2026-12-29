@@ -195,6 +195,72 @@ impl Permission {
     }
 }
 
+struct Interview {
+    request: Value,
+    call: Option<String>,
+    questions: Value,
+}
+
+impl Interview {
+    fn parse(msg: &Value) -> Option<Self> {
+        let params = &msg["params"];
+        if params.to_string().len() > MAX_TEXT {
+            return None;
+        }
+        // Grok keys the response by the exact question text, even when it supplies IDs.
+        let mut questions = params["questions"].clone();
+        for q in questions.as_array_mut()? {
+            let title = q["question"].as_str()?.to_owned();
+            q["id"] = json!(title);
+            q["multiSelect"] = json!(q["multiSelect"] == true || q["multi_select"] == true);
+            q["isOther"] = json!(true);
+        }
+        super::valid_questions(&questions).then(|| Self {
+            request: msg["id"].clone(),
+            call: params["toolCallId"].as_str().map(String::from),
+            questions,
+        })
+    }
+
+    async fn answer(self, server: &mut AppServer, reply: Option<Value>) -> Result<()> {
+        let mut result = json!({"outcome":"cancelled"});
+        if let Some(reply) = reply {
+            result = json!({"outcome":"accepted","answers":{}});
+            for q in self.questions.as_array().unwrap() {
+                let key = q["id"].as_str().unwrap();
+                let field = &reply[key];
+                let mut labels = vec![];
+                let mut notes = vec![];
+                for value in field["answers"].as_array().into_iter().flatten() {
+                    let option = q["options"]
+                        .as_array()
+                        .and_then(|opts| opts.iter().find(|o| o["label"] == *value));
+                    if let Some(option) = option {
+                        labels.push(value.clone());
+                        if q["multiSelect"] != true && option["preview"].is_string() {
+                            result["annotations"][key]["preview"] = option["preview"].clone();
+                        }
+                    } else if let Some(text) = value.as_str() {
+                        notes.push(text);
+                    }
+                }
+                if labels.is_empty() {
+                    labels.push(json!("Other"));
+                }
+                result["answers"][key] = labels.into();
+                if !notes.is_empty() {
+                    result["annotations"][key]["notes"] = json!(notes.join("\n"));
+                }
+            }
+        }
+        write(
+            &mut server.stdin,
+            json!({"jsonrpc":"2.0","id":self.request,"result":result}),
+        )
+        .await
+    }
+}
+
 struct Call {
     id: String,
     title: String,
@@ -211,6 +277,7 @@ struct Turn {
     plan: Option<String>,
     calls: HashMap<String, Call>,
     permissions: HashMap<String, Permission>,
+    interviews: HashMap<String, Interview>,
     stopping: bool,
 }
 
@@ -356,7 +423,7 @@ pub(super) async fn run(
     sink.emit(Output::Process(server._child.id().context("Grok exited")?))
         .await?;
     let session=timeout(Duration::from_secs(30),async{
-        let hello=request(&mut server,Some(sink),1,"initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"helmr","version":env!("CARGO_PKG_VERSION")}})).await?;
+        let hello=request(&mut server,Some(sink),1,"initialize",json!({"protocolVersion":1,"clientCapabilities":{},"_meta":{"startupHints":{"nonInteractive":false}},"clientInfo":{"name":"helmr","version":env!("CARGO_PKG_VERSION")}})).await?;
         ensure!(hello["protocolVersion"]==1,"Grok ACP 版本不兼容");
         let mut params=json!({"cwd":summary.cwd,"mcpServers":[]});
         if summary.settings.permission_mode.as_deref() != Some("native") {
@@ -418,11 +485,17 @@ pub(super) async fn run(
                                 request.answer(&mut server,false).await?;
                                 sink.emit(Output::Resolved(action)).await?;
                             }
+                            for (action,request) in t.interviews.drain(){
+                                request.answer(&mut server,None).await?;
+                                sink.emit(Output::Resolved(action)).await?;
+                            }
                         }
                     }
                     Some(Input::Answer(action,answer))=>{
                         if let Some(request)=turn.as_mut().and_then(|t|t.permissions.remove(&action)){
                             request.answer(&mut server,answer=="accept").await?;
+                        } else if let Some(request)=turn.as_mut().and_then(|t|t.interviews.remove(&action)){
+                            request.answer(&mut server, Some(answer)).await?;
                         }
                     }
                 }
@@ -433,7 +506,28 @@ pub(super) async fn run(
         if let Some(method) = msg["method"].as_str() {
             let params = &msg["params"];
             if msg.get("id").is_some() {
-                if method == "session/request_permission"
+                if matches!(method, "_x.ai/ask_user_question" | "x.ai/ask_user_question")
+                    && params["sessionId"] == session
+                    && let Some(t) = &mut turn
+                    && let Some(request) = Interview::parse(&msg)
+                {
+                    if t.stopping {
+                        request.answer(&mut server, None).await?;
+                        continue;
+                    }
+                    t.progress.finish(sink).await?;
+                    let action = id();
+                    let meta = json!({"method":method, "questions":request.questions});
+                    t.interviews.insert(action.clone(), request);
+                    sink.emit(Output::Item(
+                        action,
+                        Kind::Question,
+                        State::Pending,
+                        String::new(),
+                        meta,
+                    ))
+                    .await?;
+                } else if method == "session/request_permission"
                     && params["sessionId"] == session
                     && let Some(t) = &mut turn
                     && !t.stopping
@@ -459,12 +553,23 @@ pub(super) async fn run(
                 && params["sessionId"] == session
                 && let Some(t) = &mut turn
             {
-                t.update(sink, &params["update"]).await?;
+                let update = &params["update"];
+                if update["sessionUpdate"] == "tool_call_update"
+                    && matches!(update["status"].as_str(), Some("completed" | "failed"))
+                    && let Some(call) = update["toolCallId"].as_str()
+                    && let Some(action) = t.interviews.iter().find_map(|(key, req)| {
+                        (req.call.as_deref() == Some(call)).then(|| key.clone())
+                    })
+                {
+                    t.interviews.remove(&action);
+                    sink.emit(Output::Resolved(action)).await?;
+                }
+                t.update(sink, update).await?;
             }
         } else if msg["id"] == n
             && let Some(mut t) = turn.take()
         {
-            for pending in t.permissions.drain().map(|(key, _)| key) {
+            for pending in t.permissions.keys().chain(t.interviews.keys()).cloned() {
                 sink.emit(Output::Resolved(pending)).await?;
             }
             let reason = msg["result"]["stopReason"].as_str();

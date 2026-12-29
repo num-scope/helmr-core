@@ -16,6 +16,33 @@ fn command_title(item: &Value) -> String {
     }
 }
 
+// Questions attached to a message have no RPC request ID. A reply is a normal
+// user message, so keep these separate from pending requestUserInput actions.
+pub(super) fn message_questions(item: &Value) -> Vec<Value> {
+    let Some(questions) = item["questions"].as_array() else {
+        return vec![];
+    };
+    if item["questions"].to_string().len() > MAX_TEXT {
+        return vec![];
+    }
+    questions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, q)| {
+            let title = q["title"].as_str().filter(|s| !s.trim().is_empty())?;
+            let options = q["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|label| json!({"label":label}))
+                .collect::<Vec<_>>();
+            Some(json!({"id":i.to_string(),"question":title,"options":options,"isOther":true}))
+        })
+        .collect()
+}
+
 pub(super) async fn map_item(sink: &Sink, method: &str, p: &Value, turn: &str) -> Result<()> {
     if method == "turn/plan/updated" {
         return sink
@@ -78,11 +105,21 @@ pub(super) async fn map_item(sink: &Sink, method: &str, p: &Value, turn: &str) -
             limited(item["review"].as_str().unwrap_or_default(), MAX_TEXT),
             json!({}),
         ),
-        "agentMessage" => (
-            Kind::Assistant,
-            item["text"].as_str().unwrap_or("").into(),
-            json!({"phase":item["phase"]}),
-        ),
+        "agentMessage" => {
+            let mut meta = json!({"phase":item["phase"]});
+            if item["delivery"] == "async" {
+                meta["delivery"] = json!("async");
+            }
+            let questions = message_questions(item);
+            if !questions.is_empty() {
+                meta["questions"] = questions.into();
+            }
+            (
+                Kind::Assistant,
+                item["text"].as_str().unwrap_or("").into(),
+                meta,
+            )
+        }
         "plan" => (
             Kind::Plan,
             limited(item["text"].as_str().unwrap_or_default(), MAX_TEXT),

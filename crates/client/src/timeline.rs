@@ -18,7 +18,10 @@ pub struct Timeline {
 
 impl Timeline {
     pub fn pending(&self) -> Option<&Item> {
-        self.items.iter().find(|i| i.state == State::Pending)
+        self.items
+            .iter()
+            .filter(|i| i.state == State::Pending)
+            .min_by_key(|i| i.meta["blocking"] == false)
     }
     pub fn steering(&self) -> bool {
         self.queue.iter().any(|q| q.steering.is_some())

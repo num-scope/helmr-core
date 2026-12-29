@@ -1014,8 +1014,28 @@ impl Engine {
                         }
                         _ => return Ok(Err(invalid("invalid answer"))),
                     };
+                    if item.kind == Kind::Question {
+                        let mut meta = item.meta.clone();
+                        let mut visible = json!({});
+                        for q in meta["questions"].as_array().into_iter().flatten() {
+                            if q["isSecret"] != true
+                                && let Some(key) = q["id"].as_str()
+                            {
+                                visible[key]["answers"] = answer[key]["answers"].clone();
+                            }
+                        }
+                        meta["answers"] = visible;
+                        j.put(
+                            action_id.clone(),
+                            Kind::Question,
+                            State::Done,
+                            item.text.clone(),
+                            meta,
+                        );
+                    } else {
+                        j.patch(action_id, State::Done);
+                    }
                     input = Some(Input::Answer(action_id.clone(), answer));
-                    j.patch(action_id, State::Done);
                     j.status(Status::Working);
                     json!({})
                 }
@@ -1216,11 +1236,11 @@ impl Engine {
                 }
                 if state == State::Pending {
                     meta["action_id"] = json!(item);
-                    meta["blocking"] = json!(true);
+                    meta["blocking"] = json!(kind != Kind::Question || meta["blocking"] != false);
                 }
                 j.put(item, kind, state, text, meta);
                 if state == State::Pending {
-                    j.status(Status::Blocked);
+                    j.status(Status::Working);
                 }
             }
             Output::Delta(item, kind, mut delta) => {
@@ -1276,10 +1296,20 @@ fn valid_answers(meta: &Value, answers: &Value) -> bool {
         && questions.len() == fields.len()
         && answers.to_string().len() <= MAX_TEXT
         && questions.iter().all(|q| {
-            q["id"]
+            let Some(values) = q["id"]
                 .as_str()
                 .and_then(|k| fields.get(k))
                 .and_then(|f| f["answers"].as_array())
-                .is_some_and(|values| !values.is_empty() && values.iter().all(Value::is_string))
+            else {
+                return false;
+            };
+            let options = q["options"].as_array().filter(|o| !o.is_empty());
+            !values.is_empty()
+                && (values.len() == 1 || q["multiSelect"] == true)
+                && values.iter().all(|v| {
+                    v.as_str().is_some_and(|text| !text.trim().is_empty())
+                        && (q["isOther"] != false
+                            || options.is_none_or(|opts| opts.iter().any(|o| o["label"] == *v)))
+                })
         })
 }

@@ -404,8 +404,8 @@ steer=${line#*'"id":"'}; steer=${steer%%'"'*}
 printf '{"id":"%s","result":{"turnId":"t"}}\n' "$steer"
 echo '{"id":"rpc1","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"c","command":"echo test"}}'
 expect '"id":"rpc1","result":{"decision":"decline"}'
-echo '{"id":99,"method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"t","itemId":"q","questions":[{"id":"q1","question":"Which?"}]}}'
-expect '"id":99,"result":{"answers":{"q1":{"answers":["one"]}}}'
+echo '{"id":99,"method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"t","itemId":"q","isBlocking":false,"questions":[{"id":"q1","question":"Which?","options":[{"label":"one","description":"first"}]},{"id":"q2","question":"Code?","isSecret":true}]}}'
+expect '"id":99,"result":{"answers":{"q1":{"answers":["one"]},"q2":{"answers":["private-input"]}}}'
 echo '{"method":"turn/plan/updated","params":{"threadId":"thread","turnId":"t","plan":[{"step":"Build","status":"inProgress"}]}}'
 echo '{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"thread","turnId":"t","itemId":"r","delta":"Public"}}'
 echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"id":"r","type":"reasoning","summary":["Public summary"],"content":["do-not-store"]}}}'
@@ -418,6 +418,7 @@ printf '%s\n' '{"method":"turn/diff/updated","params":{"threadId":"thread","turn
 echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"id":"mcp","type":"mcpToolCall","server":"docs","tool":"lookup","arguments":{"q":"help"},"result":{"content":[{"type":"text","text":"answered"},{"type":"image","data":"YWJj"}]}}}}'
 echo '{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"t","itemId":"m","delta":"# He"}}'
 echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"m","text":"# Hello"}}}'
+echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"ask","text":"","phase":"commentary","delivery":"async","questions":[{"title":"Ship?","options":["Yes","No"]},{"title":"Why?"}]}}}'
 echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
 expect '"review/start"'
 case "$line" in *'"type":"uncommittedChanges"'*) ;; *) exit 1 ;; esac
@@ -502,7 +503,7 @@ read -r line
             "question",
             "question.answer",
             "answers",
-            json!({"q1":{"answers":["one"]}}),
+            json!({"q1":{"answers":["one"]},"q2":{"answers":["private-input"]}}),
         ),
     ] {
         let item = loop {
@@ -512,6 +513,10 @@ read -r line
                 break item;
             }
         };
+        if kind == "question" {
+            assert_eq!(item["meta"]["blocking"], false);
+            assert_eq!(c.snapshot(&s)["info"]["status"], "working");
+        }
         c.call(
             method,
             json!({"op_id":kind,"session":s,"turn_id":turn["turn_id"],
@@ -525,6 +530,11 @@ read -r line
     let snapshot = c.snapshot(&s);
     let items = snapshot["items"].as_array().unwrap();
     let get = |kind: &str| items.iter().find(|i| i["kind"] == kind).unwrap();
+    assert_eq!(
+        get("question")["meta"]["answers"],
+        json!({"q1":{"answers":["one"]}})
+    );
+    assert!(!snapshot.to_string().contains("private-input"));
     assert_eq!(get("user")["blocks"][0]["type"], "image");
     assert_eq!(get("user")["blocks"][1]["type"], "file");
     assert!(snapshot.get("queue").is_none());
@@ -566,8 +576,12 @@ read -r line
         .iter()
         .filter(|i| i["kind"] == "assistant")
         .collect::<Vec<_>>();
-    assert_eq!(assistants.len(), 1);
+    assert_eq!(assistants.len(), 2);
     assert_eq!(assistants[0]["text"], "# Hello");
+    let ask = &assistants[1]["meta"];
+    assert_eq!(ask["delivery"], "async");
+    assert_eq!(ask["questions"][0]["options"][1]["label"], "No");
+    assert_eq!(ask["questions"][1]["question"], "Why?");
     c.send(&s, "review", "/review ");
     assert_eq!(c.event("turn.done")["outcome"], "completed");
     assert!(
@@ -709,7 +723,15 @@ case "$line" in
   *set_model*) id=${line#*'"id":"'}; id=${id%%'"'*}; printf '{"id":"%s","type":"response","success":true,"data":{"provider":"demo","id":"demo-2"}}\n' "$id" ;;
   *get_state*) printf '{"id":"init","type":"response","command":"get_state","success":true,"data":{"sessionFile":"%s/pi.jsonl","thinkingLevel":"high","model":{"provider":"demo","id":"%s"}}}\n' "$HELMR_HOME" "$model" ;;
   *extension_ui_response*)
-    case "$line" in *'"confirmed":false'*'"id":"ask"'*) echo '{"type":"agent_settled","aborted":false}' ;; *) exit 1 ;; esac ;;
+    case "$line" in
+      *'"confirmed":false'*'"id":"ask"'*)
+        echo '{"type":"extension_ui_request","id":"pick","method":"select","title":"Pick","options":["A","B"]}'
+        echo '{"type":"extension_ui_request","id":"short","method":"input","title":"Optional","timeout":10}' ;;
+      *'"id":"pick"'*'"value":"B"'*) echo '{"type":"extension_ui_request","id":"type","method":"input","title":"Name?","placeholder":"Type here"}' ;;
+      *'"id":"type"'*'"value":"Ali"'*) echo '{"type":"extension_ui_request","id":"edit","method":"editor","title":"Edit","prefill":"First"}' ;;
+      *'"id":"edit"'*'"value":"First\nSecond"'*) echo '{"type":"agent_settled","aborted":false}' ;;
+      *) exit 1 ;;
+    esac ;;
   *request-write*) echo '{"type":"extension_ui_request","id":"ask","method":"confirm","title":"Pi · write","message":"README.md"}' ;;
   *prompt*hello*|*hello*prompt*)
     echo '{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
@@ -815,6 +837,34 @@ done
         json!({"op_id":"reject","session":s,"turn_id":turn["turn_id"],
         "action_id":approval["meta"]["action_id"],"decision":"decline"}),
     );
+    for (method, answer) in [
+        ("select", "B"),
+        ("input", "Ali"),
+        ("editor", "First\nSecond"),
+    ] {
+        let item = c.event("item.upsert")["item"].clone();
+        assert_eq!(item["kind"], "question");
+        assert_eq!(item["meta"]["method"], method);
+        let params = |op: &str, value: &str| {
+            json!({"op_id":op,"session":s,"turn_id":turn["turn_id"],
+            "action_id":item["id"],"answers":{"value":{"answers":[value]}}})
+        };
+        if method == "select" {
+            let expiring = c.event("item.upsert")["item"].clone();
+            let expired = c.event("item.patch");
+            assert_eq!(expired["item_id"], expiring["id"]);
+            assert_eq!(expired["patch"]["state"], "cancelled");
+            let snapshot = c.snapshot(&s);
+            assert_eq!(snapshot["info"]["pending_count"], 1);
+            assert_eq!(snapshot["info"]["status"], "blocked");
+            assert_eq!(
+                c.request("question.answer", params("invalid", "Z"))["ok"],
+                false
+            );
+        }
+        c.call("question.answer", params(method, answer));
+        assert_eq!(c.event("item.upsert")["item"]["state"], "done");
+    }
     assert_eq!(c.event("turn.done")["outcome"], "completed");
     assert_eq!(fs::read_to_string(settings).unwrap(), initial);
     fs::remove_file(exe).unwrap();
@@ -873,6 +923,8 @@ while IFS= read -r line; do
    echo '{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"title":"Edit file"},"options":[{"kind":"allow_always","optionId":"persistent"},{"kind":"allow_once","optionId":"once"},{"kind":"reject_once","optionId":"no"}]}}';;
   *session/cancel*) echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}';;
   *'"optionId":"once"'*)
+   echo '{"jsonrpc":"2.0","id":"question","method":"_x.ai/ask_user_question","params":{"sessionId":"s","toolCallId":"ask","questions":[{"question":"Targets?","multiSelect":true,"options":[{"label":"A"},{"label":"B"}]},{"question":"When?","options":[{"label":"Now"}]}]}}';;
+  *'"id":"question"'*'"annotations":{"When?":{"notes":"Tomorrow"}}'*'"answers":{"Targets?":["A","B"],"When?":["Other"]}'*'"outcome":"accepted"'*)
    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"edit","kind":"edit","title":"Edit file","content":[{"type":"diff","path":"笔记.md","oldText":"before","newText":"after"}]}}}'
    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed"}}}'
    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}'
@@ -904,6 +956,11 @@ done
         }
     };
     c.call("approval.answer",json!({"op_id":"answer","session":s,"action_id":action,"turn_id":turn["turn_id"],"decision":"accept"}));
+    let question = c.event("item.upsert")["item"].clone();
+    assert_eq!(question["kind"], "question");
+    assert_eq!(question["meta"]["questions"][0]["multiSelect"], true);
+    c.call("question.answer",json!({"op_id":"choices","session":s,"action_id":question["id"],
+        "turn_id":turn["turn_id"],"answers":{"Targets?":{"answers":["A","B"]},"When?":{"answers":["Tomorrow"]}}}));
     assert_eq!(c.event("item.append_text")["delta"], "done");
     assert_eq!(c.event("turn.done")["outcome"], "completed");
     let snapshot = c.snapshot(&s);

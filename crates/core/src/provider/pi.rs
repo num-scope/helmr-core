@@ -48,6 +48,41 @@ fn cancel(request: &Value) -> Value {
     json!({"type":"extension_ui_response","id":request,"cancelled":true})
 }
 
+struct Dialog {
+    request: Value,
+    deadline: Option<tokio::time::Instant>,
+}
+
+fn question(event: &Value) -> Option<Value> {
+    let title = event["title"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Pi");
+    let mut q = json!({"id":"value","question":title});
+    match event["method"].as_str()? {
+        "select" => {
+            let choices = event["options"].as_array()?;
+            if choices.is_empty() {
+                return None;
+            }
+            q["options"] = choices.iter().map(|v| json!({"label":v})).collect();
+            q["isOther"] = json!(false);
+        }
+        "editor" => {
+            q["multiline"] = json!(true);
+            q["prefill"] = event["prefill"].clone();
+        }
+        "input" => q["placeholder"] = event["placeholder"].clone(),
+        _ => return None,
+    }
+    let questions = json!([q]);
+    super::valid_questions(&questions).then(|| {
+        json!({
+            "method":event["method"], "questions":questions
+        })
+    })
+}
+
 async fn rpc(
     stdin: &mut tokio::process::ChildStdin,
     stdout: &mut BufReader<tokio::process::ChildStdout>,
@@ -241,9 +276,20 @@ pub(super) async fn run(
     let mut message = id();
     let mut progress = activity::Progress::default();
     let mut calls = HashMap::<String, (_, Option<Instant>)>::new();
-    let mut approvals = HashMap::<String, Value>::new();
+    let mut dialogs = HashMap::<String, Dialog>::new();
     loop {
+        let expiry = dialogs
+            .iter()
+            .filter_map(|(key, d)| Some((d.deadline?, key.clone())))
+            .min();
         let line = tokio::select! {
+            // Pi resolves timed dialogs itself, without a matching notification.
+            _=async { tokio::time::sleep_until(expiry.as_ref().unwrap().0).await }, if expiry.is_some()=>{
+                let (_, action) = expiry.unwrap();
+                dialogs.remove(&action);
+                sink.emit(Output::Resolved(action)).await?;
+                continue;
+            }
             cmd=rx.recv()=>{
                 match cmd{
                     None=>return Ok(()),
@@ -288,15 +334,20 @@ pub(super) async fn run(
                     Some(Input::Interrupt) if active=>{
                         interrupted=true;
                         write(&mut stdin,json!({"type":"abort","id":id()})).await?;
-                        for (action, request) in approvals.drain() {
-                            write(&mut stdin, cancel(&request)).await?;
+                        for (action, dialog) in dialogs.drain() {
+                            write(&mut stdin, cancel(&dialog.request)).await?;
                             sink.emit(Output::Resolved(action)).await?;
                         }
                     },
                     Some(Input::Answer(action, answer))=>{
-                        if let Some(request) = approvals.remove(&action) {
-                            write(&mut stdin, json!({"type":"extension_ui_response",
-                                "id":request,"confirmed":answer=="accept" && !interrupted})).await?;
+                        if let Some(dialog) = dialogs.remove(&action) {
+                            let mut reply = json!({"type":"extension_ui_response","id":dialog.request});
+                            if answer.is_string() {
+                                reply["confirmed"] = json!(answer == "accept" && !interrupted);
+                            } else {
+                                reply["value"] = answer["value"]["answers"][0].clone();
+                            }
+                            write(&mut stdin, reply).await?;
                         }
                     },
                     _=>{}
@@ -308,26 +359,50 @@ pub(super) async fn run(
         let event: Value = serde_json::from_slice(&line).context("Pi RPC 消息格式错误")?;
         if dialog(&event) {
             let request = &event["id"];
-            if active
-                && !interrupted
-                && event["method"] == "confirm"
-                && request.is_string()
-                && !approvals.values().any(|id| id == request)
+            if dialogs.values().any(|d| d.request == *request) {
+                continue;
+            }
+            if !active || interrupted || !request.is_string() || line.len() > MAX_TEXT * 4 {
+                write(&mut stdin, cancel(request)).await?;
+                continue;
+            }
+            let (kind, meta) = if event["method"] == "confirm"
                 && matches!(mode, "on-request" | "pi-native")
-                && line.len() <= MAX_TEXT * 4
             {
-                let action = id();
-                approvals.insert(action.clone(), request.clone());
                 let title = event["title"].as_str().unwrap_or("Pi");
                 let message = event["message"].as_str().unwrap_or_default();
                 let detail = json!({"reason":format!("{title}\n{message}"),"cwd":summary.cwd});
-                sink.emit(Output::Item(
-                    action, Kind::Approval, State::Pending, String::new(),
+                (
+                    Kind::Approval,
                     json!({"method":"session/request_permission","options":["accept","decline"],"detail":detail}),
-                )).await?;
+                )
+            } else if line.len() <= MAX_TEXT
+                && let Some(meta) = question(&event)
+            {
+                (Kind::Question, meta)
             } else {
                 write(&mut stdin, cancel(request)).await?;
-            }
+                continue;
+            };
+            let action = id();
+            let deadline = event["timeout"]
+                .as_u64()
+                .and_then(|ms| tokio::time::Instant::now().checked_add(Duration::from_millis(ms)));
+            dialogs.insert(
+                action.clone(),
+                Dialog {
+                    request: request.clone(),
+                    deadline,
+                },
+            );
+            sink.emit(Output::Item(
+                action,
+                kind,
+                State::Pending,
+                String::new(),
+                meta,
+            ))
+            .await?;
             continue;
         }
         if !active {
@@ -484,7 +559,7 @@ pub(super) async fn run(
             _ => continue,
         }
         active = false;
-        for (action, _) in approvals.drain() {
+        for (action, _) in dialogs.drain() {
             sink.emit(Output::Resolved(action)).await?;
         }
         let outcome = if interrupted {
