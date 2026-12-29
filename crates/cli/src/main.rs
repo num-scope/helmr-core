@@ -1,5 +1,7 @@
 //! Helmr's command line. Session replies and streamed events are JSON lines.
+mod args;
 use anyhow::{Context, Result, bail, ensure};
+use clap::ArgMatches;
 use helmr_client::{Client, Update};
 use helmr_protocol::{Command, MAX_FRAME};
 use serde_json::{Value, json};
@@ -10,39 +12,12 @@ use std::{
 };
 use uuid::Uuid;
 
-const HELP: &str = r#"Usage: helmr [--host SSH_ALIAS] COMMAND
-
-  helmr                         Open the bundled desktop app, or show help
-  helmr daemon start|status|restart|stop-if-idle|stop
-  helmr version                 Show installed and running Core versions and protocol
-  helmr update [--check]        Update the local Core or only check for a release
-  helmr --help | --version
-
-Local and SSH commands:
-  status | resources | providers | models AGENT [CWD] | bots | machines [--watch] | workspace
-  sessions [CURSOR] | events | watch SESSION [FROM_SEQ]
-  create AGENT CWD | send SESSION TEXT | upload SESSION TEXT FILE... | queue SESSION TURN TEXT
-  interrupt SESSION TURN | resume SESSION | close SESSION
-  approve SESSION TURN ACTION accept|decline
-  call METHOD [PARAMS_JSON]
-Use - for stdin in place of text or params. Paths are interpreted on the execution host.
-Local status never starts a stopped daemon. Other session commands start it on demand.
-"#;
-
-const DAEMON_HELP: &str = r#"Usage: helmr daemon COMMAND
-  start         Start the local daemon in the background, or reuse it
-  status        Inspect the local daemon without starting it
-  restart       Restart the engine and keep active agents
-  stop-if-idle  Stop only if there are no active tasks, approvals, uploads or Git jobs
-  stop          Stop the daemon and interrupt all active agents
-"#;
-
 fn desktop() -> Result<()> {
     let desktop = std::env::current_exe()?
         .canonicalize()?
         .with_file_name(format!("helmr-desktop{}", std::env::consts::EXE_SUFFIX));
     if !desktop.is_file() {
-        print!("{HELP}");
+        args::cli().print_help()?;
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -95,116 +70,10 @@ fn input(s: &str) -> Result<String> {
     Ok(text)
 }
 
-fn command(args: &[&str]) -> Result<Command> {
-    let op = Uuid::new_v4().to_string();
-    let (method, params) = match args {
-        ["status"] => ("core.status", json!({})),
-        ["resources"] => ("core.resources", json!({})),
-        ["providers"] => ("provider.list", json!({})),
-        ["models", provider] => ("provider.models", json!({"provider":provider})),
-        ["models", provider, cwd] => ("provider.models", json!({"provider":provider,"cwd":cwd})),
-        ["bots"] => ("bot.list", json!({})),
-        ["machines", "--watch"] => ("machine.list", json!({"watch":true})),
-        ["machines"] => ("machine.list", json!({})),
-        ["workspace"] => ("workspace.get", json!({})),
-        ["events"] | ["sessions"] => (
-            "session.list",
-            json!({"watch":args[0]=="events","limit":100}),
-        ),
-        ["sessions", cursor] => ("session.list", json!({"cursor":cursor,"limit":100})),
-        ["watch", session] => ("session.subscribe", json!({"session":session})),
-        ["watch", session, seq] => (
-            "session.subscribe",
-            json!({"session":session,"from_seq":seq.parse::<u64>()?}),
-        ),
-        ["create", provider, cwd] => (
-            "session.create",
-            json!({"op_id":op,"provider":provider,"cwd":cwd}),
-        ),
-        ["upload", session, text, first, rest @ ..] => {
-            let files = std::iter::once(first)
-                .chain(rest)
-                .map(std::path::absolute)
-                .collect::<io::Result<Vec<_>>>()?;
-            (
-                "message.send",
-                json!({"op_id":op,"session":session,"mode":"start","text":input(text)?,"attachments":files}),
-            )
-        }
-        ["send", session, text] => (
-            "message.send",
-            json!({"op_id":op,"session":session,"mode":"start","text":input(text)?}),
-        ),
-        ["queue", session, turn, text] => (
-            "message.send",
-            json!({"op_id":op,"session":session,"turn_id":turn,"mode":"queue","text":input(text)?}),
-        ),
-        ["interrupt", session, turn] => (
-            "run.interrupt",
-            json!({"op_id":op,"session":session,"turn_id":turn}),
-        ),
-        ["resume", session] => ("session.resume", json!({"op_id":op,"session":session})),
-        ["close", session] => ("session.close", json!({"op_id":op,"session":session})),
-        ["approve", session, turn, action, decision] => (
-            "approval.answer",
-            json!({"op_id":op,"session":session,"turn_id":turn,"action_id":action,"decision":decision}),
-        ),
-        ["call", method, params] => (*method, serde_json::from_str(&input(params)?)?),
-        ["call", method] => (*method, json!({})),
-        _ => bail!("{HELP}"),
-    };
-    let cmd: Command = serde_json::from_value(json!({"method":method,"params":params}))?;
-    ensure!(
-        !matches!(cmd, Command::Hello { .. } | Command::MachineOpen { .. }),
-        "use --host for SSH"
-    );
-    Ok(cmd)
-}
-
-fn main() -> Result<()> {
-    let values: Vec<_> = std::env::args().skip(1).collect();
-    let args: Vec<_> = values.iter().map(String::as_str).collect();
-    let (host, args) = match args.as_slice() {
-        [] => return desktop(),
-        ["-h" | "--help" | "help"] => {
-            print!("{HELP}");
-            return Ok(());
-        }
-        ["--version" | "-V"] => {
-            println!("{}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        ["--host", target, rest @ ..] => {
-            ensure!(helmr_client::valid_host(target), "invalid SSH host");
-            (*target, rest)
-        }
-        other => ("", other),
-    };
-    let cmd = match args {
-        ["version" | "update", ..] if !host.is_empty() => bail!("updates are local only"),
-        ["version"] => return control(&["update", "--status"]),
-        ["update"] | ["update", "--check"] => return control(args),
-        ["update", ..] => bail!("Usage: helmr update [--check]"),
-        ["daemon", ..] if !host.is_empty() => bail!("daemon commands are local only"),
-        ["daemon"] | ["daemon", "-h" | "--help" | "help"] => {
-            print!("{DAEMON_HELP}");
-            return Ok(());
-        }
-        // Client::start performs the authenticated, idempotent background launch.
-        ["daemon", "start"] => Command::Status {},
-        [
-            "daemon",
-            action @ ("status" | "restart" | "stop" | "stop-if-idle"),
-        ] => {
-            return control(&[action]);
-        }
-        ["daemon", ..] => bail!("{DAEMON_HELP}"),
-        ["status"] if host.is_empty() => return control(&["status"]),
-        _ => command(args)?,
-    };
+fn request(host: &str, name: &str, cmd: Command) -> Result<()> {
+    let watch = matches!(name, "watch" | "events")
+        || (name == "machines" && matches!(cmd, Command::Machines { watch: true }));
     let mut pending = Some(cmd);
-    let watch =
-        args == ["machines", "--watch"] || matches!(args.first(), Some(&"watch" | &"events"));
     let client = Client::start(host.into(), || {});
     let mut streaming = false;
     loop {
@@ -219,7 +88,7 @@ fn main() -> Result<()> {
         match update {
             Update::Connected => {
                 let cmd = pending.take().context("connection changed")?;
-                let ok = if args[0] == "upload" {
+                let ok = if name == "upload" {
                     client.send_with_upload(cmd)
                 } else {
                     client.send(cmd)
@@ -232,8 +101,16 @@ fn main() -> Result<()> {
             ),
             Update::Offline(message) => bail!("{message}"),
             Update::Event(event, data) => println!("{}", json!({"event":event,"data":data})),
-            Update::Reply(_, r) => {
+            Update::Reply(command, r) => {
                 if let Some(error) = r.error {
+                    if let Command::Models { provider, .. } = command.as_ref()
+                        && error.code == "unsupported_capability"
+                    {
+                        bail!(
+                            "cannot list models for '{provider}' ({})\nCheck available agents with 'helmr provider list' on the same host.",
+                            error.code
+                        );
+                    }
                     bail!("{} ({})", error.message, error.code);
                 }
                 println!("{}", r.result.unwrap_or(Value::Null));
@@ -244,4 +121,184 @@ fn main() -> Result<()> {
             }
         }
     }
+}
+
+fn directory(cwd: &str, remote: bool) -> Result<String> {
+    if remote {
+        // The execution host may use a different path syntax from the CLI.
+        let windows = matches!(cwd.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+        ensure!(
+            cwd.starts_with('/') || cwd.starts_with(r"\\") || windows,
+            "--host requires an absolute path on the remote machine"
+        );
+        return Ok(cwd.to_owned());
+    }
+    let path = std::path::absolute(cwd)?;
+    ensure!(path.is_dir(), "not a directory: {}", path.display());
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("project path is not valid UTF-8"))
+}
+
+fn command(name: &str, args: &ArgMatches, remote: bool) -> Result<Command> {
+    let value = |key: &str| args.get_one::<String>(key).unwrap().clone();
+    let op = || Uuid::new_v4().to_string();
+    Ok(match name {
+        "status" | "start" => Command::Status {},
+        "resources" => Command::Resources {},
+        "providers" => Command::Providers {},
+        "models" => Command::Models {
+            provider: value("AGENT"),
+            cwd: args
+                .get_one::<String>("CWD")
+                .map(|cwd| directory(cwd, remote))
+                .transpose()?,
+        },
+        "bots" => Command::Bots {},
+        "machines" => Command::Machines {
+            watch: args.get_flag("watch"),
+        },
+        "workspace" => Command::WorkspaceGet { watch: false },
+        "events" | "sessions" => Command::List {
+            watch: name == "events",
+            cursor: if name == "sessions" {
+                args.get_one::<String>("CURSOR").cloned()
+            } else {
+                None
+            },
+            limit: Some(100),
+            status: None,
+            cwd: None,
+        },
+        "watch" => Command::Subscribe {
+            session: value("SESSION"),
+            from_seq: args.get_one::<u64>("FROM_SEQ").copied(),
+        },
+        "create" => {
+            let cwd = args.get_one::<String>("CWD").map(String::as_str);
+            ensure!(
+                !remote || cwd.is_some(),
+                "supply a remote project directory with --host"
+            );
+            Command::Create {
+                op_id: op(),
+                provider: value("AGENT"),
+                cwd: directory(cwd.unwrap_or("."), remote)?,
+                model: None,
+                model_source: None,
+                settings: None,
+                instructions: None,
+                bot: None,
+            }
+        }
+        "send" | "upload" | "queue" => {
+            let attachments = if name == "upload" {
+                args.get_many::<std::path::PathBuf>("FILE")
+                    .unwrap()
+                    .map(|file| {
+                        ensure!(file.is_file(), "not a file: {}", file.display());
+                        std::path::absolute(file)?
+                            .into_os_string()
+                            .into_string()
+                            .map_err(|_| anyhow::anyhow!("file path is not valid UTF-8"))
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            };
+            Command::Send {
+                op_id: op(),
+                session: value("SESSION"),
+                mode: if name == "queue" { "queue" } else { "start" }.into(),
+                turn_id: (name == "queue").then(|| value("TURN")),
+                turn: None,
+                attachments,
+                text: input(&value("TEXT"))?,
+            }
+        }
+        "interrupt" => Command::Interrupt {
+            op_id: op(),
+            session: value("SESSION"),
+            turn_id: value("TURN"),
+        },
+        "resume" => Command::Resume {
+            op_id: op(),
+            session: value("SESSION"),
+        },
+        "close" => Command::Close {
+            op_id: op(),
+            session: value("SESSION"),
+        },
+        "approve" => Command::Approve {
+            op_id: op(),
+            session: value("SESSION"),
+            turn_id: value("TURN"),
+            action_id: value("ACTION"),
+            decision: value("DECISION"),
+        },
+        "call" => {
+            let method = value("METHOD");
+            let params = match args.get_one::<String>("PARAMS_JSON") {
+                Some(raw) => serde_json::from_str(&input(raw)?).context("invalid PARAMS_JSON")?,
+                None => json!({}),
+            };
+            let cmd = serde_json::from_value(json!({"method":method,"params":params}))
+                .with_context(|| format!("invalid call to {method}"))?;
+            ensure!(
+                !matches!(cmd, Command::Hello { .. } | Command::MachineOpen { .. }),
+                "use --host for SSH"
+            );
+            cmd
+        }
+        _ => unreachable!("unknown command {name}"),
+    })
+}
+
+fn main() -> Result<()> {
+    let mut cli = args::cli();
+    let parsed = cli.get_matches_mut();
+    if parsed.get_flag("version") {
+        ensure!(
+            parsed.subcommand().is_none(),
+            "--version cannot be combined with a command"
+        );
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    // A host can precede or follow the command, but never silently replace another target.
+    let mut hosts = std::iter::successors(Some(&parsed), |m| m.subcommand().map(|(_, sub)| sub))
+        .filter_map(|m| m.try_get_one::<String>("host").ok().flatten());
+    let host = hosts.next().map(String::as_str).unwrap_or_default();
+    ensure!(hosts.next().is_none(), "specify --host only once");
+    let remote = !host.is_empty();
+    let Some((name, args)) = parsed.subcommand() else {
+        ensure!(
+            !remote,
+            "expected a command after --host, see 'helmr --help'"
+        );
+        return desktop();
+    };
+    let (name, args) = match name {
+        "session" | "provider" | "daemon" => {
+            let Some((sub, args)) = args.subcommand() else {
+                return Ok(cli.find_subcommand_mut(name).unwrap().print_help()?);
+            };
+            match (name, sub) {
+                ("daemon", _) if remote => bail!("daemon commands are local only"),
+                ("daemon", "start") => (sub, args),
+                ("daemon", action) => return control(&[action]),
+                ("session", "list") => ("sessions", args),
+                ("provider", "list") => ("providers", args),
+                _ => (sub, args),
+            }
+        }
+        "version" | "update" if remote => bail!("{name} is local only"),
+        "version" => return control(&["update", "--status"]),
+        "update" if args.get_flag("check") => return control(&["update", "--check"]),
+        "update" => return control(&["update"]),
+        "status" if !remote => return control(&["status"]),
+        _ => (name, args),
+    };
+    let cmd = command(name, args, remote)?;
+    request(host, name, cmd)
 }

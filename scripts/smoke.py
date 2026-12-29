@@ -19,19 +19,26 @@ with tempfile.TemporaryDirectory(prefix="hm-", dir="/tmp" if sys.platform == "da
 
     def run(*args, check=True):
         print(Path(args[0]).name, *args[1:3], flush=True)
-        return subprocess.run(args, env=env, timeout=20, capture_output=True, check=check)
+        return subprocess.run(args, cwd=root, env=env, timeout=20, capture_output=True, check=check)
 
     def call(*args):
         return json.loads(run(cli, *args).stdout)
 
     try:
         assert b"helmr daemon" in run(cli, "--help").stdout
+        for path in ["daemon start", "session send", "provider models", "update", "sessions", "models"]:
+            help_text = run(cli, *path.split(), "--help").stdout
+            assert f"Usage: helmr {path}".encode() in help_text, help_text
+            assert run(cli, "help", *path.split()).stdout == help_text
+        assert b"<TEXT>" in run(cli, "session", "send", "id", check=False).stderr
+        assert run(cli, "--version", "daemon", "start", check=False).returncode != 0
         assert run(cli, "status", check=False).returncode != 0
         assert run(cli, "--host", "test", "daemon", "stop", check=False).returncode != 0
         started = call("daemon", "start")
         assert call("status")["pid"] == started["pid"]
         assert call("daemon", "start")["pid"] == started["pid"]
-        session = call("create", "fake", root)["id"]
+        session = call("session", "create", "fake", ".")["id"]
+        assert call("session", "list")["sessions"][0]["id"] == session
         call("send", session, "/wait")
         restarted = call("daemon", "restart")
         assert restarted["holder_pid"] == started["holder_pid"] and restarted["pid"] != started["pid"]
@@ -39,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix="hm-", dir="/tmp" if sys.platform == "da
         refused = run(cli, "daemon", "stop-if-idle", check=False)
         assert refused.returncode != 0 and "审批".encode() in refused.stderr, refused.stderr
         assert call("sessions")["sessions"][0]["status"] == "working"
-        call("close", session)
+        call("session", "close", session)
         run(cli, "daemon", "stop-if-idle")
     finally:
         run(cli, "daemon", "stop", check=False)
