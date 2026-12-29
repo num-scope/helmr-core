@@ -109,7 +109,7 @@ impl Engine {
                 return Err(invalid("定时任务需要固定的工作目录和任务内容"));
             }
             if !(bot.paused
-                || crate::executable(&bot.provider, self.fake).is_some()
+                || self.agents.resolve(&bot.provider).is_some()
                 || bot.provider == "fake" && self.fake)
             {
                 return Err(failure("provider_unavailable", "此 Agent 不可用"));

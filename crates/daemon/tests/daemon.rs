@@ -86,6 +86,50 @@ impl Drop for Daemon {
 }
 
 #[test]
+fn provider_paths_are_host_local_and_version_detection_is_explicit() {
+    let mut daemon = Daemon::new();
+    let custom = daemon.home.join("custom pi");
+    let default = daemon.home.join("pi");
+    for (file, version) in [(&custom, "2.0.0"), (&default, "1.0.0")] {
+        fs::write(
+            file,
+            format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho pi {version}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    daemon.start();
+    let mut client = daemon.connect();
+    assert_eq!(
+        client.call("provider.list", json!({}))["provider_settings"],
+        true
+    );
+    assert_eq!(
+        client.call("provider.inspect", json!({}))["pi"]["version"],
+        "1.0.0"
+    );
+    client.call("provider.set_path", json!({"provider":"pi","path":custom}));
+    assert_eq!(
+        client.request("provider.set_path", json!({"provider":"pi","path":"pi"}))["ok"],
+        false
+    );
+    daemon.stop();
+    daemon.start();
+    let mut client = daemon.connect();
+    let result = client.call("provider.inspect", json!({}));
+    assert_eq!(result["pi"]["version"], "2.0.0");
+    fs::remove_file(custom).unwrap();
+    let result = client.call("provider.inspect", json!({}));
+    assert!(result["pi"]["path"].is_null() && result["pi"]["custom"].is_string());
+    client.call("provider.set_path", json!({"provider":"pi","path":null}));
+    assert_eq!(
+        client.call("provider.inspect", json!({}))["pi"]["version"],
+        "1.0.0"
+    );
+    daemon.stop();
+}
+
+#[test]
 fn bridge_exits_when_daemon_stops_with_ssh_input_still_open() {
     use std::process::Stdio;
 

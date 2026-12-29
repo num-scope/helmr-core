@@ -1,5 +1,6 @@
 //! Headless Helmr session runtime. The executable and OS listener live in helmr-daemon.
 pub use helmr_protocol as protocol;
+mod agents;
 mod codex_config;
 mod engine;
 pub use engine::Exit;

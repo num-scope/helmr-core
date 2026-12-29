@@ -63,6 +63,7 @@ struct Client {
 }
 
 pub struct Engine {
+    agents: crate::agents::Executables,
     links: HashMap<String, Vec<(String, helmr_protocol::workspace::Activity)>>,
     registry: helmr_protocol::workspace::Registry,
     dir: PathBuf,
@@ -135,6 +136,7 @@ impl Engine {
             Control::Release(key).send()?;
         }
         Ok(Self {
+            agents: crate::agents::Executables::load(&dir, host.fake)?,
             holder_pid: host.holder_pid,
             holder_version: host.holder_version,
             limits,
@@ -223,16 +225,22 @@ impl Engine {
                     if !self.clients.contains_key(&key) {
                         continue;
                     }
+                    if let Command::InspectProviders {} = request.command {
+                        self.agents
+                            .inspect(self.clients[&key].out.clone(), request.id);
+                        continue;
+                    }
                     if matches!(
                         request.command,
                         Command::Threads { .. } | Command::Preview { .. }
                     ) {
                         let out = self.clients[&key].out.clone();
                         let history = self.history.clone();
+                        let agents = self.agents.clone();
                         tokio::spawn(async move {
                             let page = tokio::time::timeout(
                                 std::time::Duration::from_secs(20),
-                                history.read(request.command),
+                                history.read(request.command, &agents),
                             )
                             .await;
                             let result = match page {
@@ -404,18 +412,19 @@ impl Engine {
                 Ok(json!({"restarting":true,"pid":std::process::id(),"holder_pid":self.holder_pid}))
             }
             Command::Stop {} | Command::StopIfIdle {} => Ok(json!({"stopping":true})),
-            Command::Models { provider, cwd }
-                if crate::executable(&provider, self.fake).is_some() =>
-            {
+            Command::Models { provider, cwd } if self.agents.resolve(&provider).is_some() => {
                 crate::models::list(&provider, cwd.as_deref())
                     .map(|models| json!({"models":models}))
                     .map_err(|e| failure("models_unavailable", e))
             }
             Command::Models { .. } => Err(unsupported()),
+            Command::SetProviderPath { provider, path } => {
+                self.agents.set_path(&self.dir, provider, path)
+            }
             Command::Providers {} => {
                 let mut providers = Vec::new();
                 for d in provider::DRIVERS {
-                    if crate::executable(d.id, self.fake).is_some() {
+                    if self.agents.resolve(d.id).is_some() {
                         providers.push(json!({"id":d.id,"name":d.name,"protocol":d.protocol(),"model_list":true,"configured_models":true,"available":true,"capabilities":d.capabilities()}));
                     }
                 }
@@ -423,7 +432,7 @@ impl Engine {
                     providers.push(json!({"id":"fake","name":"Fake","available":true,"capabilities":provider::capabilities("fake")}));
                 }
                 Ok(
-                    json!({"providers":providers,"completions":true,"codex_commands":true,"native_history":true}),
+                    json!({"providers":providers,"completions":true,"codex_commands":true,"native_history":true,"provider_settings":true}),
                 )
             }
             Command::Operation { op_id } => Ok(self.operations.get(&op_id).map_or(
@@ -599,7 +608,7 @@ impl Engine {
             ..
         } = cmd
         {
-            executable = crate::executable(&provider, self.fake);
+            executable = self.agents.resolve(&provider);
             if executable.is_none() && !(provider == "fake" && self.fake) {
                 return Ok(Err(failure(
                     "provider_unavailable",
@@ -762,7 +771,7 @@ impl Engine {
                     if j.thread.is_none() {
                         return Ok(Err(invalid("尚未取得智能体会话，请稍后再试")));
                     }
-                    executable = crate::executable(agent, self.fake);
+                    executable = self.agents.resolve(agent);
                     if executable.is_none() {
                         return Ok(Err(failure(
                             "provider_unavailable",
@@ -838,7 +847,7 @@ impl Engine {
                             }
                             if !self.runtimes.contains_key(&key) {
                                 let agent = &j.info.summary.provider;
-                                executable = crate::executable(agent, self.fake);
+                                executable = self.agents.resolve(agent);
                                 if !lifecycle::can_sleep(j) || executable.is_none() {
                                     return Ok(Err(failure(
                                         "provider_unavailable",
@@ -960,7 +969,7 @@ impl Engine {
                 }
                 Command::Resume { .. } => {
                     let agent = &j.info.summary.provider;
-                    executable = crate::executable(agent, self.fake);
+                    executable = self.agents.resolve(agent);
                     if status != Status::Failed
                         || j.thread.is_none()
                         || executable.is_none()

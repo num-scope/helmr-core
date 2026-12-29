@@ -34,7 +34,7 @@ impl History {
             .map(|(_, row)| row.clone())
     }
 
-    pub async fn read(&self, cmd: Command) -> Result<Value> {
+    pub async fn read(&self, cmd: Command, agents: &crate::agents::Executables) -> Result<Value> {
         let _permit = SLOTS.acquire().await?;
         let home = std::env::home_dir().context("无法获取用户目录")?;
         if let Command::Preview { handle } = cmd {
@@ -42,7 +42,7 @@ impl History {
                 .lookup(&handle)
                 .context("列表已过期，请重新打开 /resume")?;
             ensure!(row.provider == "codex", "该智能体不提供独立预览");
-            let path = crate::executable("codex", false).context("找不到 Codex")?;
+            let path = agents.resolve("codex").context("找不到 Codex")?;
             let mut server = AppServer::start(path, &home, None).await?;
             let mut page = server
                 .request(
@@ -89,7 +89,7 @@ impl History {
             }
         }
         ensure!(all || !paths.is_empty(), "项目目录不可用");
-        let path = crate::executable(&provider, false).context("找不到智能体")?;
+        let path = agents.resolve(&provider).context("找不到智能体")?;
         // Start discovery outside project trees so listing never runs a project's startup hooks.
         let (rows, next) = match provider.as_str() {
             "codex" => {

@@ -38,9 +38,10 @@ impl Engine {
             }
             _ => Vec::new(),
         };
+        let agents = self.agents.clone();
         tokio::spawn(async move {
             let result = match JOBS.try_acquire() {
-                Ok(_permit) => load(cwd, source, advertised).await,
+                Ok(_permit) => load(cwd, source, advertised, &agents).await,
                 Err(_) => Err(failure("busy", "正在加载其他候选项，请稍后重试")),
             };
             let mut bytes = response(id.clone(), result);
@@ -52,7 +53,12 @@ impl Engine {
     }
 }
 
-async fn load(cwd: String, source: CompletionSource, mut advertised: Vec<AgentCommand>) -> Reply {
+async fn load(
+    cwd: String,
+    source: CompletionSource,
+    mut advertised: Vec<AgentCommand>,
+    agents: &crate::agents::Executables,
+) -> Reply {
     if !Path::new(&cwd).is_absolute() || !Path::new(&cwd).is_dir() {
         return Err(invalid("项目目录不可用"));
     }
@@ -72,7 +78,7 @@ async fn load(cwd: String, source: CompletionSource, mut advertised: Vec<AgentCo
             ..
         } => {
             let driver = provider::driver(&agent).ok_or_else(unsupported)?;
-            let path = crate::executable(&agent, false).ok_or_else(unsupported)?;
+            let path = agents.resolve(&agent).ok_or_else(unsupported)?;
             let result = tokio::time::timeout(
                 Duration::from_secs(8),
                 driver.commands(path, Path::new(&cwd), profile.as_deref()),

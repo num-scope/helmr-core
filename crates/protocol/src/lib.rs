@@ -183,6 +183,13 @@ pub enum Command {
     StopIfIdle {},
     #[serde(rename = "provider.list")]
     Providers {},
+    #[serde(rename = "provider.inspect")]
+    InspectProviders {},
+    #[serde(rename = "provider.set_path")]
+    SetProviderPath {
+        provider: String,
+        path: Option<String>,
+    },
     #[serde(rename = "provider.threads")]
     Threads {
         #[serde(default)]
