@@ -17,20 +17,21 @@ Helmr Core 提供后台服务和 `helmr` 命令行工具，支持 macOS、Window
 ```sh
 helmr daemon start
 helmr status
-helmr providers
+helmr provider list
 ```
 
 ## 管理会话
 
 | 命令 | 用途 |
 | --- | --- |
-| `helmr sessions` | 列出本机会话 |
-| `helmr --host build-server sessions` | 通过 SSH 别名 `build-server` 查询远程会话 |
+| `helmr session list` | 列出本机会话 |
+| `helmr session create codex .` | 在当前目录创建 Codex 会话 |
+| `helmr --host build-server session list` | 通过 SSH 别名 `build-server` 查询远程会话 |
 | `helmr resources` | 查看智能体进程和内存占用 |
 | `helmr daemon restart` | 重启会话引擎，保持智能体运行 |
 | `helmr daemon stop-if-idle` | 仅在空闲时停止后台 |
 
-**`helmr daemon stop` 会中断正在执行的任务。** 使用 `helmr --help` 查看全部命令。
+**`helmr daemon stop` 会中断正在执行的任务。** 使用 `helmr --help` 查看命令概览，使用 `helmr session send --help` 查看具体参数。原有的 `helmr sessions`、`helmr send` 等简写仍然可用。
 
 ## 更新与数据
 

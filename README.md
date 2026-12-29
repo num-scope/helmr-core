@@ -17,20 +17,21 @@ Set up Codex, Grok, or Pi on the host that will run your tasks. Start the servic
 ```sh
 helmr daemon start
 helmr status
-helmr providers
+helmr provider list
 ```
 
 ## Manage sessions
 
 | Command | Purpose |
 | --- | --- |
-| `helmr sessions` | List local sessions |
-| `helmr --host build-server sessions` | List remote sessions using the SSH alias `build-server` |
+| `helmr session list` | List local sessions |
+| `helmr session create codex .` | Create a Codex session in the current directory |
+| `helmr --host build-server session list` | List remote sessions using the SSH alias `build-server` |
 | `helmr resources` | Inspect agent processes and memory usage |
 | `helmr daemon restart` | Restart the session engine while keeping agents running |
 | `helmr daemon stop-if-idle` | Stop the service only when idle |
 
-**`helmr daemon stop` interrupts active tasks.** Use `helmr --help` to see all commands.
+**`helmr daemon stop` interrupts active tasks.** Use `helmr --help` for an overview and `helmr session send --help` for command details. Existing shortcuts such as `helmr sessions` and `helmr send` still work.
 
 ## Updates and data
 
