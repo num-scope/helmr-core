@@ -272,6 +272,19 @@ pub(super) async fn run(
                         progress=activity::Progress::default();
                         message=id();
                     },
+                    Some(Input::Steer(item,text,paths))=>{
+                        if !active || interrupted {
+                            sink.emit(Output::Steered(item, false)).await?;
+                            continue;
+                        }
+                        let Ok(mut request)=tokio::task::spawn_blocking(move||prompt(text,paths)).await? else {
+                            sink.emit(Output::Steered(item, false)).await?;
+                            continue;
+                        };
+                        request["type"]=json!("steer");
+                        request["id"]=json!(item);
+                        write(&mut stdin,request).await?;
+                    },
                     Some(Input::Interrupt) if active=>{
                         interrupted=true;
                         write(&mut stdin,json!({"type":"abort","id":id()})).await?;
@@ -323,6 +336,13 @@ pub(super) async fn run(
         let kind = event["type"].as_str().unwrap_or("");
         let msg = &event["message"];
         match kind {
+            "response" if event["command"] == "steer" => {
+                if let Some(item) = event["id"].as_str() {
+                    sink.emit(Output::Steered(item.into(), event["success"] == true))
+                        .await?;
+                }
+                continue;
+            }
             "response" if event["command"] == "prompt" => {
                 ensure!(
                     event["success"] == true,

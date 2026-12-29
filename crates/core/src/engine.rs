@@ -74,6 +74,7 @@ pub struct Engine {
     runtimes: HashMap<String, Live>,
     holder_pid: u32,
     holder_version: String,
+    holder_steer: bool,
     limits: lifecycle::Limits,
     pending: HashMap<String, (usize, usize)>,
     flushing: bool,
@@ -101,6 +102,13 @@ fn event_bytes(event: &Event) -> Vec<u8> {
     line
 }
 
+// An engine upgrade can leave an older holder running the existing agents.
+fn capabilities(agent: &str, holder_steer: bool) -> helmr_protocol::Capabilities {
+    let mut caps = provider::capabilities(agent);
+    caps.steer &= holder_steer;
+    caps
+}
+
 impl Engine {
     pub fn load(dir: PathBuf, tx: mpsc::Sender<EngineMsg>, mut host: Welcome) -> Result<Self> {
         let limits = lifecycle::Limits::load()?;
@@ -109,7 +117,7 @@ impl Engine {
         let mut sessions = Journal::load(&dir, &mut operations)?;
         let mut runtimes = HashMap::new();
         for (key, j) in &mut sessions {
-            j.info.capabilities = provider::capabilities(&j.info.summary.provider);
+            j.info.capabilities = capabilities(&j.info.summary.provider, host.steer);
             j.info.capabilities.resume &= j.thread.is_some();
             if matches!(j.info.summary.status, Status::Closed | Status::Failed) {
                 continue;
@@ -139,6 +147,7 @@ impl Engine {
             agents: crate::agents::Executables::load(&dir, host.fake)?,
             holder_pid: host.holder_pid,
             holder_version: host.holder_version,
+            holder_steer: host.steer,
             limits,
             pending: HashMap::new(),
             flushing: false,
@@ -425,7 +434,7 @@ impl Engine {
                 let mut providers = Vec::new();
                 for d in provider::DRIVERS {
                     if self.agents.resolve(d.id).is_some() {
-                        providers.push(json!({"id":d.id,"name":d.name,"protocol":d.protocol(),"model_list":true,"configured_models":true,"available":true,"capabilities":d.capabilities()}));
+                        providers.push(json!({"id":d.id,"name":d.name,"protocol":d.protocol(),"model_list":true,"configured_models":true,"available":true,"capabilities":capabilities(d.id, self.holder_steer)}));
                     }
                 }
                 if self.fake {
@@ -657,7 +666,7 @@ impl Engine {
                 instructions = (!text.is_empty()).then_some(text);
             }
             let mut settings = settings.unwrap_or_default();
-            let capabilities = provider::capabilities(&provider);
+            let capabilities = capabilities(&provider, self.holder_steer);
             if (model.is_some() || model_source.is_some() || settings != Default::default())
                 && !capabilities.model_pick
                 || instructions.is_some() && !capabilities.instructions
@@ -734,6 +743,35 @@ impl Engine {
             start = true;
             result
         } else {
+            // Reuse the original payload and the same checks as a direct steer.
+            let mut queued = None;
+            let cmd = if let Command::SteerQueued {
+                session,
+                op_id,
+                item_id,
+                turn_id,
+            } = cmd
+            {
+                let Some(q) = self
+                    .sessions
+                    .get(&session)
+                    .and_then(|j| j.queue.iter().find(|q| q.id == item_id))
+                else {
+                    return Ok(Err(failure("not_queued", "该消息已离开队列")));
+                };
+                queued = Some(item_id);
+                Command::Send {
+                    session,
+                    op_id,
+                    turn_id: Some(turn_id),
+                    turn: None,
+                    mode: "steer".into(),
+                    text: q.text.clone(),
+                    attachments: q.attachments.clone(),
+                }
+            } else {
+                cmd
+            };
             if matches!(
                 &cmd,
                 Command::Send { .. } | Command::Resume { .. } | Command::Permission { .. }
@@ -762,7 +800,7 @@ impl Engine {
                         return Ok(Err(failure("not_idle", "请在本轮结束后修改权限")));
                     }
                     let agent = &j.info.summary.provider;
-                    let capabilities = provider::capabilities(agent);
+                    let capabilities = capabilities(agent, self.holder_steer);
                     if !capabilities.permission_change
                         || !capabilities.permission_modes.contains(&mode)
                     {
@@ -896,6 +934,19 @@ impl Engine {
                             input = Some(Input::Start(text, attachments, options));
                             json!({"item_id":item_id,"turn_id":turn})
                         }
+                        "steer" if j.info.capabilities.steer => {
+                            if turn_id.is_none() || j.stopping || status != Status::Working {
+                                return Ok(Err(failure(
+                                    "stale_turn",
+                                    "当前任务无法接收引导，消息未发送",
+                                )));
+                            }
+                            if !j.start_steer(&item_id, queued.as_deref(), &text, &attachments) {
+                                return Ok(Err(failure("busy", "上一条引导消息仍在发送")));
+                            }
+                            input = Some(Input::Steer(item_id.clone(), text, attachments));
+                            json!({"item_id":queued.unwrap_or(item_id), "turn_id":turn_id, "steering":true})
+                        }
                         "queue" if j.info.capabilities.queue => {
                             if turn_id.is_none()
                                 || j.stopping
@@ -922,6 +973,12 @@ impl Engine {
                     }
                 }
                 Command::CancelQueued { item_id, .. } => {
+                    if j.queue
+                        .iter()
+                        .any(|q| q.id == item_id && q.steering.is_some())
+                    {
+                        return Ok(Err(failure("busy", "正在引导，暂时无法撤回")));
+                    }
                     if !j.cancel_queued(&item_id) {
                         return Ok(Err(failure("not_queued", "该消息已离开队列")));
                     }
@@ -1133,6 +1190,7 @@ impl Engine {
                     }
                 }
             }
+            Output::Steered(item, accepted) => j.finish_steer(&item, accepted),
             Output::Resolved(action) => {
                 if !j.item(&action).is_some_and(|i| i.state == State::Pending) {
                     return Ok(());

@@ -26,6 +26,7 @@ pub enum Input {
         Vec<String>,
         Option<Box<helmr_protocol::TurnOptions>>,
     ),
+    Steer(String, String, Vec<String>),
     Interrupt,
     Answer(String, Value),
 }
@@ -40,6 +41,7 @@ pub enum Output {
     Delta(String, Kind, String),
     Item(String, Kind, State, String, Value),
     Resolved(String),
+    Steered(String, bool),
     End(String, Option<String>),
     Exit(String),
 }
@@ -151,6 +153,10 @@ async fn fake(sink: &Sink, mut rx: mpsc::Receiver<Input>) -> Result<()> {
             }
             Input::Start(text, _, _) => text,
             Input::Answer(_, _) => "Answered".to_string(),
+            Input::Steer(item, _, _) => {
+                sink.emit(Output::Steered(item, false)).await?;
+                continue;
+            }
             Input::Interrupt => {
                 sink.emit(Output::End("interrupted".into(), None)).await?;
                 continue;

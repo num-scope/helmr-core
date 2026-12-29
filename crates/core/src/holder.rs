@@ -43,6 +43,8 @@ pub(crate) struct Welcome {
     pub holder_pid: u32,
     #[serde(default)]
     pub holder_version: String,
+    #[serde(default)]
+    pub steer: bool,
     pub fake: bool,
     pub live: HashMap<String, Live>,
 }
@@ -127,6 +129,7 @@ impl Holder {
             manifest: Welcome {
                 holder_pid: std::process::id(),
                 holder_version: env!("CARGO_PKG_VERSION").into(),
+                steer: true,
                 fake,
                 live: HashMap::new(),
             },

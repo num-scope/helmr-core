@@ -201,6 +201,11 @@ impl Journal {
             "queue.removed" if before == u64::MAX => {
                 self.queue.retain(|q| data["item_id"] != q.id);
             }
+            "queue.steering" if before == u64::MAX => {
+                if let Some(q) = self.queue.iter_mut().find(|q| data["item_id"] == q.id) {
+                    q.steering = data["attempt"].as_str().map(str::to_owned);
+                }
+            }
             "item.upsert" => {
                 let item: Item = serde_json::from_value(data["item"].clone())?;
                 if item.created_seq >= before {
@@ -409,6 +414,69 @@ impl Journal {
         turn
     }
 
+    pub fn start_steer(
+        &mut self,
+        key: &str,
+        queued: Option<&str>,
+        text: &str,
+        files: &[String],
+    ) -> bool {
+        if self.queue.iter().any(|q| q.steering.is_some())
+            || self
+                .items
+                .iter()
+                .any(|i| i.kind == Kind::User && i.state == State::Streaming)
+        {
+            return false;
+        }
+        if let Some(item) = queued {
+            // Keep the original position until the provider acknowledges this attempt.
+            self.emit("queue.steering", json!({"item_id":item,"attempt":key}));
+        } else {
+            let mut meta = attachments(files);
+            meta["steer"] = json!(true);
+            self.put(key.into(), Kind::User, State::Streaming, text.into(), meta);
+        }
+        true
+    }
+
+    pub fn finish_steer(&mut self, key: &str, accepted: bool) {
+        if let Some(q) = self
+            .queue
+            .iter()
+            .find(|q| q.steering.as_deref() == Some(key))
+            .cloned()
+        {
+            if accepted {
+                self.emit("queue.removed", json!({"item_id":q.id}));
+                let mut meta = attachments(&q.attachments);
+                meta["steer"] = json!(true);
+                self.put(q.id, Kind::User, State::Done, q.text, meta);
+            } else {
+                self.emit("queue.steering", json!({"item_id":q.id,"attempt":null}));
+            }
+            return;
+        }
+        let Some(item) = self.item(key).filter(|i| {
+            i.kind == Kind::User && i.state == State::Streaming && i.meta["steer"] == true
+        }) else {
+            return;
+        };
+        if accepted {
+            self.patch(key, State::Done);
+        } else {
+            // A rejected or unconfirmed steer must never run later as a separate task.
+            let meta = json!({"unsent":true,"steer":true,"attachments":item.blocks});
+            self.put(
+                key.into(),
+                Kind::Notice,
+                State::Cancelled,
+                item.text.clone(),
+                meta,
+            );
+        }
+    }
+
     pub fn cancel_queued(&mut self, key: &str) -> bool {
         let Some(message) = self.queue.iter().find(|q| q.id == key).cloned() else {
             return false;
@@ -417,6 +485,9 @@ impl Journal {
         self.put(message.id, Kind::Notice, State::Cancelled, message.text, {
             let mut data = attachments(&message.attachments);
             data["unsent"] = json!(true);
+            if message.steering.is_some() {
+                data["steer"] = json!(true);
+            }
             data
         });
         true
@@ -431,6 +502,14 @@ impl Journal {
     pub fn finish(&mut self, outcome: &str, status: Status, error: Option<String>) {
         if outcome != "completed" {
             self.clear_queue();
+        } else if let Some(key) = self
+            .queue
+            .iter()
+            .find(|q| q.steering.is_some())
+            .map(|q| q.id.clone())
+        {
+            // Without an acknowledgement, automatically starting this message risks running it twice.
+            self.cancel_queued(&key);
         }
         let unfinished = self
             .items
@@ -439,6 +518,10 @@ impl Journal {
             .map(|i| (i.id.clone(), i.state))
             .collect::<Vec<_>>();
         for (key, state) in unfinished {
+            if self.item(&key).is_some_and(|i| i.meta["steer"] == true) {
+                self.finish_steer(&key, false);
+                continue;
+            }
             self.patch(
                 &key,
                 match (state, outcome) {

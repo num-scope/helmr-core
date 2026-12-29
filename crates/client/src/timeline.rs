@@ -20,6 +20,15 @@ impl Timeline {
     pub fn pending(&self) -> Option<&Item> {
         self.items.iter().find(|i| i.state == State::Pending)
     }
+    pub fn steering(&self) -> bool {
+        self.queue.iter().any(|q| q.steering.is_some())
+            || self
+                .items
+                .iter()
+                .rev()
+                .find(|i| i.kind == helmr_protocol::Kind::User)
+                .is_some_and(|i| i.state == State::Streaming && i.meta["steer"] == true)
+    }
     pub fn apply(&mut self, event: &str, d: &Value) -> Option<()> {
         let seq = d["seq"].as_u64()?;
         if seq <= self.seq {
@@ -33,6 +42,10 @@ impl Timeline {
                 .queue
                 .push(serde_json::from_value(d["message"].clone()).ok()?),
             "queue.removed" => self.queue.retain(|q| d["item_id"] != q.id),
+            "queue.steering" => {
+                let message = self.queue.iter_mut().find(|q| d["item_id"] == q.id)?;
+                message.steering = d["attempt"].as_str().map(str::to_owned);
+            }
             "item.upsert" => {
                 let item: Item = serde_json::from_value(d["item"].clone()).ok()?;
                 if let Some(i) = self.items.iter_mut().find(|i| i.id == item.id) {

@@ -392,6 +392,16 @@ case "$line" in *'"effort":"high"'*'"sandboxPolicy":{"type":"workspaceWrite"}'*'
 case "$line" in *'Review only'*|*'use rust'*) exit 1 ;; esac
 case "$line" in *'"type":"localImage"'*'Attached file:'*'hello'*) ;; *) exit 1 ;; esac
 echo '{"id":3,"result":{"turn":{"id":"t"}}}'
+for response in '"error":{"message":"busy"}' '"result":{"turnId":"t"}'; do
+    expect '"turn/steer"'
+    case "$line" in *'"expectedTurnId":"t"'*'"type":"localImage"'*'"queued guidance"'*) ;; *) exit 1 ;; esac
+    steer=${line#*'"id":"'}; steer=${steer%%'"'*}
+    printf '{"id":"%s",%s}\n' "$steer" "$response"
+done
+expect '"turn/steer"'
+case "$line" in *'"expectedTurnId":"t"'*'"focus on tests"'*) ;; *) exit 1 ;; esac
+steer=${line#*'"id":"'}; steer=${steer%%'"'*}
+printf '{"id":"%s","result":{"turnId":"t"}}\n' "$steer"
 echo '{"id":"rpc1","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"c","command":"echo test"}}'
 expect '"id":"rpc1","result":{"decision":"decline"}'
 echo '{"id":99,"method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"t","itemId":"q","questions":[{"id":"q1","question":"Which?"}]}}'
@@ -470,6 +480,22 @@ read -r line
     invalid["settings"]["effort"] = json!("unknown");
     assert_eq!(c.request("message.send", json!({"session":s,"mode":"start","op_id":"invalid-setting","text":"hello","turn":invalid}))["ok"],false);
     let turn = c.call("message.send",json!({"session":s,"mode":"start","op_id":"first","turn":options,"text":"hello","attachments":[picture,cfg]}));
+    let queued = c.call("message.send", json!({"session":s,"mode":"queue","turn_id":turn["turn_id"],"op_id":"later","text":"queued guidance","attachments":[picture]}));
+    let guide = |op: &str| json!({"session":s,"turn_id":turn["turn_id"],"op_id":op,"item_id":queued["item_id"]});
+    c.call("queue.steer", guide("declined"));
+    assert!(c.event("queue.steering")["attempt"].is_string());
+    assert!(c.event("queue.steering")["attempt"].is_null());
+    assert_eq!(c.snapshot(&s)["queue"][0]["id"], queued["item_id"]);
+    let retry = c.call("queue.steer", guide("retry"));
+    assert_eq!(retry, c.call("queue.steer", guide("retry")));
+    assert_eq!(c.event("queue.removed")["item_id"], queued["item_id"]);
+    assert_eq!(
+        c.request("queue.steer", guide("late"))["error"]["code"],
+        "not_queued"
+    );
+    let steer = json!({"session":s,"mode":"steer","turn_id":turn["turn_id"],"op_id":"guide","text":"focus on tests"});
+    let accepted = c.call("message.send", steer.clone());
+    assert_eq!(accepted, c.call("message.send", steer));
     for (kind, method, field, answer) in [
         ("approval", "approval.answer", "decision", json!("decline")),
         (
@@ -501,6 +527,19 @@ read -r line
     let get = |kind: &str| items.iter().find(|i| i["kind"] == kind).unwrap();
     assert_eq!(get("user")["blocks"][0]["type"], "image");
     assert_eq!(get("user")["blocks"][1]["type"], "file");
+    assert!(snapshot.get("queue").is_none());
+    let promoted = items.iter().find(|i| i["id"] == queued["item_id"]).unwrap();
+    assert_eq!(promoted["turn_id"], turn["turn_id"]);
+    assert_eq!(promoted["blocks"][0]["type"], "image");
+    assert_eq!(promoted["state"], "done");
+    let guided = items
+        .iter()
+        .find(|i| i["id"] == accepted["item_id"])
+        .unwrap();
+    assert_eq!(guided["turn_id"], turn["turn_id"]);
+    assert_eq!(guided["state"], "done");
+    assert_eq!(guided["kind"], "user");
+    assert_eq!(guided["text"], "focus on tests");
     assert_eq!(get("progress")["text"], "Public summary");
     assert!(!snapshot.to_string().contains("do-not-store"));
     assert_eq!(get("plan")["state"], "done");
@@ -672,8 +711,14 @@ case "$line" in
   *extension_ui_response*)
     case "$line" in *'"confirmed":false'*'"id":"ask"'*) echo '{"type":"agent_settled","aborted":false}' ;; *) exit 1 ;; esac ;;
   *request-write*) echo '{"type":"extension_ui_request","id":"ask","method":"confirm","title":"Pi · write","message":"README.md"}' ;;
-  *prompt*)
+  *prompt*hello*|*hello*prompt*)
     echo '{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+    continue ;;
+  *steer*|*prompt*)
+    case "$line" in
+      *steer*) id=${line#*'"id":"'}; id=${id%%'"'*}; printf '{"id":"%s","type":"response","command":"steer","success":true,"data":{"disposition":"queued"}}\n' "$id" ;;
+      *) echo '{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}' ;;
+    esac
     echo '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"HIDDEN"}}'
     echo '{"type":"tool_execution_start","toolCallId":"r","toolName":"read","args":{"path":"README.md"}}'
     echo '{"type":"tool_execution_end","toolCallId":"r","toolName":"read","result":{"content":[{"type":"text","text":"OK"}]}}'
@@ -707,11 +752,22 @@ done
     );
     let s=c.call("session.create",json!({"op_id":"create","provider":"pi","cwd":daemon.home,"model":"demo-model","settings":{"effort":"high"},"model_source":options["models"][0]["source"]}))["id"].clone();
     let _ = c.snapshot(&s);
-    c.send(&s, "first", "hello");
+    let turn = c.send(&s, "first", "hello");
+    let guided = c.call("message.send",json!({"op_id":"guide","mode":"steer","session":s,"turn_id":turn["turn_id"],"text":"check the tests"}));
     assert_eq!(c.event("item.append_text")["delta"], "Pi ");
     assert_eq!(c.event("turn.done")["outcome"], "completed");
     let snapshot = c.snapshot(&s);
     assert!(!snapshot.to_string().contains("HIDDEN"));
+    assert!(
+        snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == guided["item_id"]
+                && i["kind"] == "user"
+                && i["state"] == "done"
+                && i["turn_id"] == turn["turn_id"])
+    );
     assert!(
         snapshot["items"]
             .as_array()

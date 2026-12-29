@@ -407,6 +407,9 @@ pub(super) async fn run(
                         write(&mut server.stdin,json!({"jsonrpc":"2.0","id":n,"method":"session/prompt","params":{"sessionId":session,"prompt":prompt}})).await?;
                         turn=Some(Turn::default());
                     }
+                    Some(Input::Steer(item,_,_))=>{
+                        sink.emit(Output::Steered(item, false)).await?;
+                    }
                     Some(Input::Interrupt)=>{
                         if let Some(t)=&mut turn{
                             t.stopping=true;

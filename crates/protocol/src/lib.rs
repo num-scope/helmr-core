@@ -327,6 +327,13 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<String>,
     },
+    #[serde(rename = "queue.steer")]
+    SteerQueued {
+        session: String,
+        op_id: String,
+        item_id: String,
+        turn_id: String,
+    },
     #[serde(rename = "queue.cancel")]
     CancelQueued {
         session: String,
@@ -492,6 +499,8 @@ pub struct QueuedMessage {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -157,6 +157,7 @@ impl Driver {
     pub fn capabilities(&self) -> Capabilities {
         Capabilities {
             interrupt: true,
+            steer: matches!(self.transport, Transport::Codex | Transport::Pi),
             queue: true,
             approvals: !self.permissions.is_empty(),
             questions: self.questions,

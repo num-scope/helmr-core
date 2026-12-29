@@ -143,6 +143,22 @@ async fn native_permissions(server: &mut AppServer, params: &mut Value) -> Resul
     Ok(())
 }
 
+fn turn_input(text: String, paths: Vec<String>) -> Vec<Value> {
+    let mut input = Vec::new();
+    for path in paths {
+        if helmr_protocol::image_path(&path) {
+            input.push(json!({"type":"localImage","path":path}));
+        } else {
+            // Codex reads local file references within its own sandbox.
+            input.push(json!({"type":"text","text":format!("Attached file: {path:?}\n"),"text_elements":[]}));
+        }
+    }
+    if !text.is_empty() {
+        input.push(json!({"type":"text","text":text,"text_elements":[]}));
+    }
+    input
+}
+
 pub(super) async fn run(
     sink: &Sink,
     mut rx: mpsc::Receiver<Input>,
@@ -299,7 +315,8 @@ pub(super) async fn run(
             Line(Vec<u8>),
         }
         let next = tokio::select! {
-            cmd=rx.recv()=>Next::Command(cmd),
+            // A steer must be addressed to Codex's turn ID, including during startup.
+            cmd=rx.recv(), if starting.is_none()=>Next::Command(cmd),
             line=frame(&mut stdout,&mut buf)=>Next::Line(line?),
         };
         let line = match next {
@@ -344,18 +361,7 @@ pub(super) async fn run(
                             .await?;
                             continue;
                         }
-                        let mut input = Vec::new();
-                        for path in paths {
-                            if helmr_protocol::image_path(&path) {
-                                input.push(json!({"type":"localImage","path":path}));
-                            } else {
-                                // Codex reads local file references within its own sandbox.
-                                input.push(json!({"type":"text","text":format!("Attached file: {path:?}\n"),"text_elements":[]}));
-                            }
-                        }
-                        if !text.is_empty() {
-                            input.push(json!({"type":"text","text":text,"text_elements":[]}));
-                        }
+                        let input = turn_input(text, paths);
                         let mut params =
                             json!({"threadId":thread,"input":input,"model":model,"summary":"auto"});
                         codex_options(&mut params, &settings, false);
@@ -367,6 +373,21 @@ pub(super) async fn run(
                             json!({"id":number,"method":"turn/start","params":params}),
                         )
                         .await?;
+                    }
+                    Some(Input::Steer(item, text, paths)) => {
+                        if let Some(current) = turn.as_ref().filter(|_| !compacting) {
+                            write(
+                                &mut stdin,
+                                json!({
+                                    "id":format!("steer:{item}"), "method":"turn/steer",
+                                    "params":{"threadId":thread, "expectedTurnId":current,
+                                        "input":turn_input(text,paths)}
+                                }),
+                            )
+                            .await?;
+                        } else {
+                            sink.emit(Output::Steered(item, false)).await?;
+                        }
                     }
                     Some(Input::Interrupt) => {
                         if starting.is_some() || turn.is_some() {
@@ -389,6 +410,14 @@ pub(super) async fn run(
             }
         };
         let msg: Value = serde_json::from_slice(&line).context("invalid Codex frame")?;
+        if msg.get("method").is_none()
+            && let Some(item) = msg["id"].as_str().and_then(|s| s.strip_prefix("steer:"))
+        {
+            let accepted = msg.get("error").is_none()
+                && turn.as_ref().is_some_and(|t| msg["result"]["turnId"] == *t);
+            sink.emit(Output::Steered(item.into(), accepted)).await?;
+            continue;
+        }
         if compacting
             && msg.get("method").is_none()
             && starting.is_some()
