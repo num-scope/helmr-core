@@ -408,7 +408,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "helmr-cli"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "helmr-client",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "helmr-client"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "base64",
  "helmr-protocol",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "helmr-core"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "base64",
@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "helmr-daemon"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "base64",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "helmr-protocol"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "libc",
  "serde",
