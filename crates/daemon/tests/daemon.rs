@@ -384,7 +384,7 @@ expect '"thread/start"'
 case "$line" in *'"modelProvider":"alternate"'*) ;; *) exit 1 ;; esac
 case "$line" in *'"developerInstructions"'*'Review only'*'use rust'*) ;; *) exit 1 ;; esac
 case "$line" in *'"model":"test-model"'*) ;; *) exit 1 ;; esac
-echo '{"id":2,"result":{"thread":{"id":"thread"}}}'
+echo '{"id":2,"result":{"thread":{"id":"thread"},"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"readOnly"}}}'
 expect '"turn/start"'
 case "$line" in *'"summary":"auto"'*) ;; *) exit 1 ;; esac
 case "$line" in *'"approvalPolicy":"on-request"'*'"approvalsReviewer":"user"'*) ;; *) exit 1 ;; esac
@@ -1073,7 +1073,18 @@ case "$line" in
     *thread/resume*) [ -f launched ] ;;
     *) exit 1 ;;
 esac
-echo '{"id":2,"result":{"thread":{"id":"test"}}}'
+if [ -n "${touch_marker:-}" ]; then
+    echo '{"id":2,"result":{"thread":{"id":"test"},"approvalPolicy":"on-request","approvalsReviewer":"auto_review","sandbox":{"type":"workspaceWrite"}}}'
+else
+    # An already loaded thread reports the previous permissions on resume.
+    echo '{"id":2,"result":{"thread":{"id":"test"},"approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}'
+    read -r line
+    case "$line" in *'"thread/settings/update"'*'"approvalPolicy":"on-request"'*'"approvalsReviewer":"auto_review"'*'"sandboxPolicy":{"type":"workspaceWrite"}'*'"threadId":"test"'*) ;; *) exit 1 ;; esac
+    echo '{"id":5,"result":{}}'
+    read -r line
+    case "$line" in *'"thread/resume"'*'"threadId":"test"'*) ;; *) exit 1 ;; esac
+    echo '{"id":6,"result":{"thread":{"id":"test"},"approvalPolicy":"on-request","approvalsReviewer":"auto_review","sandbox":{"type":"workspaceWrite"}}}'
+fi
 read -r _
 echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
 if [ -n "${touch_marker:-}" ]; then
@@ -1094,7 +1105,7 @@ read -r _
     let mut c = daemon.connect();
     let session = c.call(
         "session.create",
-        json!({"op_id":"c","provider":"codex","cwd":daemon.home}),
+        json!({"op_id":"c","provider":"codex","cwd":daemon.home,"settings":{"permission_mode":"auto-review"}}),
     )["id"]
         .clone();
     c.snapshot(&session);

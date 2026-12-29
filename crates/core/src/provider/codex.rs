@@ -71,14 +71,23 @@ pub(crate) fn review(text: &str) -> Option<&str> {
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
+// Thread creation uses a sandbox name, while turns and settings use a policy.
+fn sandbox_kind(name: &str) -> &'static str {
+    match name {
+        "danger-full-access" => "dangerFullAccess",
+        "workspace-write" => "workspaceWrite",
+        _ => "readOnly",
+    }
+}
+
 fn codex_options(params: &mut Value, options: &helmr_protocol::RunSettings, thread: bool) {
     let mode = options.permission_mode.as_deref().unwrap_or("read-only");
     // Omit all overrides for native mode. Older sessions without a mode stay read-only.
     if mode != "native" {
-        let (sandbox, policy) = match mode {
-            "danger-full-access" => ("danger-full-access", "dangerFullAccess"),
-            "workspace-write" | "auto-review" => ("workspace-write", "workspaceWrite"),
-            _ => ("read-only", "readOnly"),
+        let sandbox = match mode {
+            "danger-full-access" | "workspace-write" => mode,
+            "auto-review" => "workspace-write",
+            _ => "read-only",
         };
         params["approvalPolicy"] = json!(if mode == "danger-full-access" {
             "never"
@@ -93,7 +102,7 @@ fn codex_options(params: &mut Value, options: &helmr_protocol::RunSettings, thre
         if thread {
             params["sandbox"] = json!(sandbox);
         } else {
-            params["sandboxPolicy"] = json!({"type":policy});
+            params["sandboxPolicy"] = json!({"type":sandbox_kind(sandbox)});
         }
     }
     if !thread && let Some(effort) = &options.effort {
@@ -141,6 +150,76 @@ async fn native_permissions(server: &mut AppServer, params: &mut Value) -> Resul
         });
     }
     Ok(())
+}
+
+async fn confirm_permissions(
+    server: &mut AppServer,
+    thread: &str,
+    params: &Value,
+    result: &Value,
+) -> Result<()> {
+    let policy = &params["approvalPolicy"];
+    if policy.is_null() {
+        // A new native thread uses the project's own settings.
+        return Ok(());
+    }
+    let reviewer = &params["approvalsReviewer"];
+    let profile = &params["permissions"];
+    let sandbox = params["sandbox"].as_str().map(sandbox_kind);
+    let verify = |reply: &Value| -> Result<()> {
+        ensure!(
+            reply["approvalPolicy"] == *policy,
+            "Codex 未应用所选审批策略，未发送消息"
+        );
+        let approved = &reply["approvalsReviewer"];
+        ensure!(
+            reviewer.is_null()
+                || approved == reviewer
+                || (reviewer == "user" && approved.is_null())
+                || (reviewer == "auto_review" && approved == "guardian_subagent"),
+            "Codex 未确认所选审批方式，请升级 Codex 或更改权限"
+        );
+        if let Some(kind) = sandbox {
+            ensure!(
+                reply["sandbox"]["type"] == kind,
+                "Codex 未应用所选沙箱，未发送消息"
+            );
+        } else {
+            ensure!(
+                profile.is_string() && reply["activePermissionProfile"]["id"] == *profile,
+                "Codex 未恢复项目权限配置，未发送消息"
+            );
+        }
+        Ok(())
+    };
+    if verify(result).is_ok() {
+        return Ok(());
+    }
+
+    // Rejoining a loaded thread can ignore resume overrides. An update only
+    // acknowledges the request, so read back the same thread before sending.
+    let mut update = json!({
+        "threadId":thread, "approvalPolicy":policy, "approvalsReviewer":reviewer
+    });
+    if let Some(kind) = sandbox {
+        update["sandboxPolicy"] = json!({"type":kind});
+    } else {
+        update["permissions"] = profile.clone();
+    }
+    server
+        .request(5, "thread/settings/update", update)
+        .await
+        .context("Codex 无法应用所选权限，请检查版本和权限配置，未发送消息")?;
+    let actual = server
+        .request(
+            6,
+            "thread/resume",
+            json!({"threadId":thread,"excludeTurns":true}),
+        )
+        .await
+        .context("无法核对 Codex 会话权限，未发送消息")?;
+    ensure!(actual["thread"]["id"] == thread, "Codex 返回了其他会话");
+    verify(&actual)
 }
 
 fn turn_input(text: String, paths: Vec<String>) -> Vec<Value> {
@@ -204,33 +283,7 @@ pub(super) async fn run(
         if !expected.is_null() && settings.permission_mode.as_deref() == Some("native") {
             native_permissions(&mut server, &mut params).await?;
         }
-        let reviewer = params["approvalsReviewer"].clone();
-        let policy = params["approvalPolicy"].clone();
-        let sandbox = match params["sandbox"].as_str() {
-            Some("read-only") => Some("readOnly"),
-            Some("workspace-write") => Some("workspaceWrite"),
-            Some("danger-full-access") => Some("dangerFullAccess"),
-            _ => None,
-        };
-        let profile = params["permissions"].clone();
-        let result = server.request(2, method, params).await?;
-        ensure!(
-            (profile.is_null() || result["activePermissionProfile"]["id"] == profile)
-                && (policy.is_null()
-                    || result["approvalPolicy"].is_null()
-                    || result["approvalPolicy"] == policy)
-                && sandbox.is_none_or(
-                    |kind| result["sandbox"].is_null() || result["sandbox"]["type"] == kind
-                ),
-            "Codex 返回的权限与选择不符，未发送消息"
-        );
-        if !reviewer.is_null() {
-            ensure!(
-                result["approvalsReviewer"] == reviewer
-                    || (reviewer == "user" && result["approvalsReviewer"].is_null()),
-                "Codex 未确认所选审批方式，请升级 Codex 或更改权限"
-            );
-        }
+        let result = server.request(2, method, params.clone()).await?;
         if let Some(source) = &model_source
             && let Some(actual) = result["modelProvider"]
                 .as_str()
@@ -249,6 +302,7 @@ pub(super) async fn run(
             expected.is_null() || expected == thread,
             "Codex 返回了其他会话"
         );
+        confirm_permissions(&mut server, &thread, &params, &result).await?;
         if sink.importing {
             let turns = result["thread"]["turns"]
                 .as_array()
