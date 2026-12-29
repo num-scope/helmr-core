@@ -2,6 +2,7 @@
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -48,6 +49,14 @@ with tempfile.TemporaryDirectory(prefix="hm-up-", dir="/tmp" if sys.platform == 
         assert (out.returncode != 0) == fail, (args, out.stdout, out.stderr)
         return None if fail else json.loads(out.stdout)
 
+    def sign(version, asset):
+        content = json.dumps(dict(version=version, protocol=info["protocol"], **asset))
+        signature = subprocess.check_output(["node", "-e", """
+            const {sign} = require('node:crypto')
+            console.log(sign(null, require('node:fs').readFileSync(0), process.env.TEST_KEY).toString('base64'))
+        """], input=f"helmr-core-v1\n{target}\n{content}".encode(), env=dict(env, TEST_KEY=keys["test_key"]))
+        return json.dumps(dict(feed=content, signature=signature.decode().strip()))
+
     build()
     for binary in [cli, daemon]:
         shutil.copy2(binaries / binary.name, binary)
@@ -82,25 +91,23 @@ with tempfile.TemporaryDirectory(prefix="hm-up-", dir="/tmp" if sys.platform == 
     else:
         # Standalone Core CI needs neither the desktop checkout nor a release secret.
         index = json.loads((source / "core-release.json").read_text())
-        content = json.dumps(dict(version=new, protocol=info["protocol"], **index["assets"][target]))
-        signature = subprocess.check_output(["node", "-e", """
-            const {sign} = require('node:crypto')
-            console.log(sign(null, require('node:fs').readFileSync(0), process.env.TEST_KEY).toString('base64'))
-        """], input=f"helmr-core-v1\n{target}\n{content}".encode(), env=dict(env, TEST_KEY=keys["test_key"]))
-        feed.write_text(json.dumps(dict(feed=content, signature=signature.decode().strip())))
+        feed.write_text(sign(new, index["assets"][target]))
     original = feed.read_bytes()
     try:
         (home / "core-update-mode").write_text("off")
-        assert call("version")["installed"] == old
+        initial = call("version")
+        assert initial["installed"] == old and initial["checked_at"] is None
         call("status", fail=True)
         started = call("daemon", "start")
         session = call("create", "fake", tmp)["id"]
         call("send", session, "/wait")
         feed.write_text(feed.read_text().replace(new, old))
         call("update", "--check", fail=True)
+        assert call("version")["checked_at"] is None
         feed.write_bytes(original)
         check = call("update", "--check")
         assert check["available"] == new and check["running"] == old, check
+        assert check["checked_at"] and call("version")["checked_at"] == check["checked_at"]
         payload.write_bytes(b"invalid")
         call("update", fail=True)
         assert call("status")["pid"] == started["pid"]
@@ -136,7 +143,7 @@ with tempfile.TemporaryDirectory(prefix="hm-up-", dir="/tmp" if sys.platform == 
         mode.write_text("notify")
         subprocess.run([daemon, "update", "--auto"], env=env, check=True)
         offered = call("version")
-        assert offered["available"] == new and offered["installed"] == old
+        assert offered["available"] == new and offered["installed"] == old and offered["checked_at"]
         mode.write_text("auto")
         assert call("daemon", "start")["version"] == old
         for _ in range(60):
@@ -151,6 +158,36 @@ with tempfile.TemporaryDirectory(prefix="hm-up-", dir="/tmp" if sys.platform == 
         active.write_bytes(b"broken")
         assert call("daemon", "start")["version"] == old
         print("Notify, automatic background update and invalid cache fallback verified")
+        call("daemon", "stop-if-idle")
+        time.sleep(1)
+
+        # Replace only the desktop bundle. With checks off the old Core must survive.
+        home = root / "desktop"
+        home.mkdir(mode=0o700)
+        env["HELMR_HOME"] = str(home)
+        (home / "core-update-mode").write_text("off")
+        pinned = root / f"core/v{old}" / feed.name
+        pinned.parent.mkdir()
+        pinned.write_bytes(original)
+        preserve = [daemon, "update", "--preserve"]
+        assert subprocess.run(preserve, env=env, capture_output=True).returncode != 0
+        assert not list(home.glob("core-updates-*/active.json"))
+        pinned.write_text(sign(old, dict(size=daemon.stat().st_size, sha256=hashlib.sha256(daemon.read_bytes()).hexdigest())))
+        copy = root / f"download/v{old}" / payload.name
+        copy.parent.mkdir()
+        shutil.copy2(daemon, copy)
+        subprocess.run(preserve, env=env, check=True)
+        cli = binaries / cli.name
+        retained = next(home.glob("core-updates-*/retained.json"))
+        retained.rename(home / "saved")
+        assert call("version")["installed"] == new
+        (home / "saved").rename(retained)
+        kept = call("version")
+        assert kept["bundled"] == new and kept["installed"] == old and kept["checked_at"] is None
+        assert call("daemon", "start")["version"] == old
+        assert call("update", "--check")["running"] == old
+        assert call("update")["running"] == new
+        print("Desktop-only upgrade, stale cache rejection and explicit Core update verified")
     finally:
         subprocess.run([cli, "daemon", "stop"], env=env, capture_output=True, timeout=10)
         server.shutdown()

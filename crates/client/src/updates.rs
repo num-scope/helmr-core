@@ -59,5 +59,7 @@ pub struct CoreStatus {
     pub holder: Option<String>,
     pub protocol: u32,
     pub available: Option<String>,
+    /// Unix seconds of the last verified update check, if known.
+    pub checked_at: Option<u64>,
     pub enabled: bool,
 }

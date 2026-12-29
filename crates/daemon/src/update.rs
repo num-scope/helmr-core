@@ -15,12 +15,12 @@ use std::{
     time::Duration,
 };
 use tempfile::NamedTempFile;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 
 const KEY: Option<&str> = option_env!("HELMR_UPDATE_PUBLIC_KEY");
 const BUILD: &str = env!("CARGO_PKG_VERSION");
 const LIMIT: u64 = 128 * 1024 * 1024;
-const PERIOD: Duration = Duration::from_secs(6 * 3600);
+const PERIOD: Duration = Duration::from_secs(24 * 3600);
 
 fn enabled() -> bool {
     KEY.is_some_and(|k| !k.is_empty())
@@ -100,7 +100,6 @@ fn read_feed(path: &Path) -> Result<(Vec<u8>, Release)> {
     Ok((bytes, release))
 }
 
-// The embedded Core is the minimum supported version for this installation.
 pub fn selected(home: &Path) -> Option<PathBuf> {
     let dir = directory(home);
     active(&dir).map(|(_, release)| release.path(&dir))
@@ -111,8 +110,13 @@ fn active(dir: &Path) -> Option<(Vec<u8>, Release)> {
         return None;
     }
     let (bytes, release) = read_feed(&dir.join("active.json")).ok()?;
-    if release.protocol != VERSION
-        || Version::parse(&release.version).ok()? <= Version::parse(BUILD).ok()?
+    if release.protocol != VERSION || release.version == BUILD {
+        return None;
+    }
+    // Never revive an older cached release just because the desktop changed.
+    // Only the exact signed selection retained at installation may precede the bundle.
+    if Version::parse(&release.version).ok()? < Version::parse(BUILD).ok()?
+        && read_feed(&dir.join("retained.json")).ok()?.0 != bytes
     {
         return None;
     }
@@ -166,17 +170,21 @@ fn stage(dir: &Path, release: &Release) -> Result<()> {
     let target = release.path(dir);
     if release.validate(&target).is_err() {
         let mut file = NamedTempFile::new_in(dir)?;
-        fetch(
-            "https://github.com/num-scope/helmr-core/releases",
-            &format!(
-                "download/v{}/helmr-core-{}{}",
-                release.version,
-                platform(),
-                env::consts::EXE_SUFFIX
-            ),
-            release.size,
-            &mut file,
-        )?;
+        if release.version == BUILD && release.validate(&env::current_exe()?).is_ok() {
+            io::copy(&mut fs::File::open(env::current_exe()?)?, &mut file)?;
+        } else {
+            fetch(
+                "https://github.com/num-scope/helmr-core/releases",
+                &format!(
+                    "download/v{}/helmr-core-{}{}",
+                    release.version,
+                    platform(),
+                    env::consts::EXE_SUFFIX
+                ),
+                release.size,
+                &mut file,
+            )?;
+        }
         file.as_file().sync_all()?;
         release.validate(file.path())?;
         #[cfg(unix)]
@@ -242,12 +250,21 @@ async fn status(home: &Path) -> Result<CoreStatus> {
     let current = running(home).await?;
     let field = |name: &str| current.as_ref()?[name].as_str().map(str::to_owned);
     let (installed, _) = installed(&dir)?;
-    let latest = read_feed(&dir.join("latest.json"))
+    let cache = dir.join("latest.json");
+    let latest = read_feed(&cache)
         .ok()
-        .map(|(_, release)| release);
-    let available = latest.filter(|r| {
-        r.protocol == VERSION && Version::parse(&r.version).is_ok_and(|v| v > installed)
+        .map(|(_, release)| release)
+        .filter(|r| r.protocol == VERSION);
+    let checked_at = latest.as_ref().and_then(|_| {
+        fs::metadata(&cache)
+            .ok()?
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|elapsed| elapsed.as_secs())
     });
+    let available = latest.filter(|r| Version::parse(&r.version).is_ok_and(|v| v > installed));
     Ok(CoreStatus {
         bundled: BUILD.into(),
         installed: installed.to_string(),
@@ -255,8 +272,26 @@ async fn status(home: &Path) -> Result<CoreStatus> {
         holder: field("holder_version"),
         protocol: VERSION,
         available: available.map(|r| r.version),
+        checked_at,
         enabled: enabled(),
     })
+}
+
+fn fetch_release(channel: &str) -> Result<(Vec<u8>, Release)> {
+    let mut bytes = Vec::new();
+    fetch(
+        option_env!("HELMR_UPDATE_URL").unwrap_or("https://helmr.wu-clan.cc/updates"),
+        &format!("core/{channel}/core-{}.json", platform()),
+        16384,
+        &mut bytes,
+    )?;
+    let release = Release::verify(&bytes, KEY.context("缺少更新公钥")?, &platform())?;
+    ensure!(
+        release.protocol == VERSION,
+        "新版 Core 需要协议 {}，请先更新桌面端或 CLI",
+        release.protocol
+    );
+    Ok((bytes, release))
 }
 
 pub async fn run(home: &Path, action: &str) -> Result<CoreStatus> {
@@ -279,19 +314,27 @@ pub async fn run(home: &Path, action: &str) -> Result<CoreStatus> {
         .open(dir.join("update.lock"))?;
     lock.try_lock().context("已有 Core 更新正在进行")?;
     let (installed, previous) = installed(&dir)?;
-    let mut bytes = Vec::new();
-    fetch(
-        option_env!("HELMR_UPDATE_URL").unwrap_or("https://helmr.wu-clan.cc/updates"),
-        &format!("core/latest/core-{}.json", platform()),
-        16384,
-        &mut bytes,
-    )?;
-    let release = Release::verify(&bytes, KEY.unwrap(), &platform())?;
-    ensure!(
-        release.protocol == VERSION,
-        "新版 Core 需要协议 {}，请先更新桌面端或 CLI",
-        release.protocol
-    );
+    if action == "--preserve" {
+        if let Some(bytes) = &previous {
+            save(&dir.join("retained.json"), bytes)?;
+            return status(home).await;
+        }
+        // Retain only the signed version already in use, never the latest offer.
+        let cached = ["active.json", "latest.json"]
+            .into_iter()
+            .filter_map(|name| read_feed(&dir.join(name)).ok())
+            .find(|(_, r)| r.version == BUILD && r.protocol == VERSION);
+        let (bytes, release) = match cached {
+            Some(pair) => pair,
+            None => fetch_release(&format!("v{BUILD}"))?,
+        };
+        ensure!(release.version == BUILD, "无法保留当前 Core 版本");
+        stage(&dir, &release)?;
+        save(&dir.join("active.json"), &bytes)?;
+        save(&dir.join("retained.json"), &bytes)?;
+        return status(home).await;
+    }
+    let (bytes, release) = fetch_release("latest")?;
     save(&dir.join("latest.json"), &bytes)?;
     if action == "--check" || (automatic && policy() != Mode::Auto) {
         return status(home).await;
@@ -363,9 +406,11 @@ pub fn schedule(home: &Path) {
     }
     let home = home.to_owned();
     tokio::spawn(async move {
-        sleep(Duration::from_secs(15)).await;
+        // Give the engine time to start before checking for a replacement.
+        let mut checks = interval_at(Instant::now() + Duration::from_secs(15), PERIOD);
+        checks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            let mut delay = PERIOD;
+            checks.tick().await;
             if Component::Core.mode(&home) != Mode::Off
                 && let Ok(exe) = env::current_exe()
             {
@@ -373,16 +418,8 @@ pub fn schedule(home: &Path) {
                 let mut cmd = tokio::process::Command::new(exe);
                 #[cfg(windows)]
                 cmd.creation_flags(0x08000000);
-                if !cmd
-                    .args(["update", "--auto"])
-                    .output()
-                    .await
-                    .is_ok_and(|r| r.status.success())
-                {
-                    delay = Duration::from_secs(1800);
-                }
+                let _ = cmd.args(["update", "--auto"]).output().await;
             }
-            sleep(delay).await;
         }
     });
 }

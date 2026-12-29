@@ -47,7 +47,10 @@ fn main() -> Result<()> {
         flags.is_empty()
             || (command == "update"
                 && flags.len() == 1
-                && matches!(flags[0].as_str(), "--check" | "--status" | "--auto"))
+                && matches!(
+                    flags[0].as_str(),
+                    "--check" | "--status" | "--auto" | "--preserve"
+                ))
             || (command == "daemon"
                 && flags
                     .iter()
