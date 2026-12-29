@@ -342,6 +342,7 @@ case "$line" in *'"developerInstructions"'*'Review only'*'use rust'*) ;; *) exit
 case "$line" in *'"model":"test-model"'*) ;; *) exit 1 ;; esac
 echo '{"id":2,"result":{"thread":{"id":"thread"}}}'
 expect '"turn/start"'
+case "$line" in *'"summary":"auto"'*) ;; *) exit 1 ;; esac
 case "$line" in *'"approvalPolicy":"on-request"'*'"approvalsReviewer":"user"'*) ;; *) exit 1 ;; esac
 case "$line" in *'"effort":"high"'*'"sandboxPolicy":{"type":"workspaceWrite"}'*'"serviceTier":"priority"'*) ;; *) exit 1 ;; esac
 case "$line" in *'Review only'*|*'use rust'*) exit 1 ;; esac
@@ -358,6 +359,9 @@ echo '{"method":"item/started","params":{"threadId":"thread","turnId":"t","item"
 echo '{"method":"item/commandExecution/outputDelta","params":{"threadId":"thread","turnId":"t","itemId":"cmd","delta":"hel"}}'
 echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"id":"cmd","type":"commandExecution","command":"echo hello","aggregatedOutput":"hello","exitCode":0}}}'
 echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"id":"edit","type":"fileChange","changes":[{"path":"a.rs","diff":"+ok"}]}}}'
+echo '{"method":"turn/diff/updated","params":{"threadId":"thread","turnId":"t","diff":"obsolete patch"}}'
+printf '%s\n' '{"method":"turn/diff/updated","params":{"threadId":"thread","turnId":"t","diff":"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+ok"}}'
+echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"id":"mcp","type":"mcpToolCall","server":"docs","tool":"lookup","arguments":{"q":"help"},"result":{"content":[{"type":"text","text":"answered"},{"type":"image","data":"YWJj"}]}}}}'
 echo '{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"t","itemId":"m","delta":"# He"}}'
 echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"m","text":"# Hello"}}}'
 echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
@@ -456,6 +460,17 @@ read -r line
     assert_eq!(get("progress")["text"], "Public summary");
     assert!(!snapshot.to_string().contains("do-not-store"));
     assert_eq!(get("plan")["state"], "done");
+    assert_eq!(get("plan")["meta"]["plan"][0]["status"], "inProgress");
+    assert_eq!(get("diff")["meta"]["changes"][0]["path"], "a.rs");
+    assert!(!snapshot.to_string().contains("obsolete patch"));
+    assert!(
+        items
+            .iter()
+            .any(|i| i["meta"]["aggregate"] == true && i["text"].as_str().unwrap().contains("+ok"))
+    );
+    assert!(items.iter().any(|i| i["meta"]["call_id"] == "t/mcp"
+        && i["text"] == "answered"
+        && i["blocks"][0]["type"] == "image"));
     assert_eq!(get("tool_result")["text"], "hello");
     assert_eq!(
         get("tool_result")["meta"]["call_id"],
@@ -658,6 +673,13 @@ done
             .as_array()
             .unwrap()
             .iter()
+            .any(|i| i["meta"]["activity"] == "thinking" && i["text"] == "")
+    );
+    assert!(
+        snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
             .any(|item| item["text"] == "Pi **OK**")
     );
     c.call("message.send",json!({"op_id":"switch","session":s,"mode":"start","text":"another","turn":{"model":"demo-2","source":options["models"][1]["source"],"settings":{}}}));
@@ -751,6 +773,8 @@ while IFS= read -r line; do
    echo '{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"title":"Edit file"},"options":[{"kind":"allow_always","optionId":"persistent"},{"kind":"allow_once","optionId":"once"},{"kind":"reject_once","optionId":"no"}]}}';;
   *session/cancel*) echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}';;
   *'"optionId":"once"'*)
+   echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"edit","kind":"edit","title":"Edit file","content":[{"type":"diff","path":"笔记.md","oldText":"before","newText":"after"}]}}}'
+   echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed"}}}'
    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}'
    echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}';;
   *) exit 2;;
@@ -782,7 +806,19 @@ done
     c.call("approval.answer",json!({"op_id":"answer","session":s,"action_id":action,"turn_id":turn["turn_id"],"decision":"accept"}));
     assert_eq!(c.event("item.append_text")["delta"], "done");
     assert_eq!(c.event("turn.done")["outcome"], "completed");
-    assert!(!c.snapshot(&s).to_string().contains("ignore-this"));
+    let snapshot = c.snapshot(&s);
+    assert!(!snapshot.to_string().contains("ignore-this"));
+    let diff = snapshot["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "diff")
+        .unwrap();
+    let file = &diff["meta"]["changes"][0];
+    assert_eq!(file["path"], "笔记.md");
+    let patch = &diff["text"].as_str().unwrap()
+        [file["start"].as_u64().unwrap() as usize..file["end"].as_u64().unwrap() as usize];
+    assert!(patch.contains("-before") && patch.contains("+after"));
     let menu = c.call(
         "workspace.complete",
         json!({"cwd":daemon.home,"source":{"kind":"agent","provider":"grok","session":s}}),

@@ -1,5 +1,5 @@
 //! Pi RPC. Only discovery runs without a persistent session.
-use super::{Input, Output, Sink, limited, write};
+use super::{Input, Output, Sink, activity, limited, write};
 use crate::{id, ipc::bounded_frame};
 use anyhow::{Context, Result, ensure};
 use helmr_protocol::{Kind, MAX_TEXT, State, Summary};
@@ -8,12 +8,12 @@ use std::{
     collections::HashMap,
     io::Write,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{io::BufReader, process::Command, sync::mpsc, time::timeout};
 
 // Pi echoes user images in several lifecycle events. Only the child pipe needs
-// this larger limit; the daemon protocol and journal remain text-only.
+// this larger limit. Only bounded tool previews are forwarded to the daemon.
 const RPC_FRAME: usize = 28 * 1024 * 1024;
 
 fn prompt(text: String, paths: Vec<String>) -> Result<Value> {
@@ -239,7 +239,8 @@ pub(super) async fn run(
     let mut interrupted = false;
     let mut failed = false;
     let mut message = id();
-    let mut calls = HashMap::new();
+    let mut progress = activity::Progress::default();
+    let mut calls = HashMap::<String, (_, Option<Instant>)>::new();
     let mut approvals = HashMap::<String, Value>::new();
     loop {
         let line = tokio::select! {
@@ -268,6 +269,7 @@ pub(super) async fn run(
                         failed=false;
                         interrupted=false;
                         calls.clear();
+                        progress=activity::Progress::default();
                         message=id();
                     },
                     Some(Input::Interrupt) if active=>{
@@ -332,9 +334,14 @@ pub(super) async fn run(
             }
             "message_update" => {
                 let update = &event["assistantMessageEvent"];
-                if update["type"] == "text_delta"
+                if update["type"] == "thinking_delta" {
+                    progress.start(sink).await?;
+                } else if update["type"] == "thinking_end" {
+                    progress.finish(sink).await?;
+                } else if update["type"] == "text_delta"
                     && let Some(delta) = update["delta"].as_str()
                 {
+                    progress.finish(sink).await?;
                     sink.emit(Output::Delta(
                         message.clone(),
                         Kind::Assistant,
@@ -345,6 +352,7 @@ pub(super) async fn run(
                 continue;
             }
             "message_end" if msg["role"] == "assistant" => {
+                progress.finish(sink).await?;
                 let stop = &msg["stopReason"];
                 failed = stop == "error";
                 interrupted |= stop == "aborted";
@@ -367,20 +375,45 @@ pub(super) async fn run(
                 message = id();
                 continue;
             }
-            "tool_execution_start" | "tool_execution_end" => {
+            "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
+                progress.finish(sink).await?;
                 let Some(key) = event["toolCallId"].as_str() else {
                     continue;
                 };
                 let name = event["toolName"].as_str().unwrap_or("Pi");
+                if kind == "tool_execution_update" {
+                    if let Some(((call, _, _), last)) = calls.get_mut(key)
+                        && last.is_none_or(|t| t.elapsed() >= Duration::from_millis(120))
+                    {
+                        let partial = visible(&event["partialResult"]);
+                        if !partial.is_empty() {
+                            *last = Some(Instant::now());
+                            sink.emit(Output::Item(
+                                format!("{call}/result"),
+                                Kind::ToolResult,
+                                State::Streaming,
+                                limited(&partial, MAX_TEXT),
+                                json!({"call_id":call}),
+                            ))
+                            .await?;
+                        }
+                    }
+                    continue;
+                }
                 let done = kind == "tool_execution_end";
-                let (call, args) = if done {
-                    calls.remove(key).unwrap_or_else(|| (id(), String::new()))
+                let (call, args, path) = if done {
+                    calls
+                        .remove(key)
+                        .map(|(call, _)| call)
+                        .unwrap_or_else(|| (id(), String::new(), String::new()))
                 } else {
-                    let entry = (id(), limited(&event["args"].to_string(), MAX_TEXT));
-                    calls.insert(key.to_owned(), entry.clone());
+                    let path = limited(event["args"]["path"].as_str().unwrap_or_default(), 1024);
+                    let entry = (id(), activity::arguments(&event["args"]), path);
+                    calls.insert(key.to_owned(), (entry.clone(), None));
                     entry
                 };
-                let meta = json!({"call_id":call,"title":limited(name,128),"duration_ms":event["durationMs"].as_u64()});
+                let mut meta = json!({"call_id":call,"type":"pi","activity":limited(name,128),
+                    "title":limited(name,128),"path":path,"duration_ms":event["durationMs"].as_u64()});
                 let state = if !done {
                     State::Streaming
                 } else if event["isError"] == true {
@@ -392,11 +425,29 @@ pub(super) async fn run(
                     call.clone(),
                     Kind::ToolCall,
                     state,
-                    args,
+                    args.clone(),
                     meta.clone(),
                 ))
                 .await?;
                 if done {
+                    if state == State::Done && !path.is_empty() && matches!(name, "edit" | "write")
+                    {
+                        let mut changes = activity::Changes::default();
+                        let args: Value = serde_json::from_str(&args).unwrap_or_default();
+                        if let Some(patch) = event["result"]["details"]["diff"].as_str() {
+                            changes.push(&path, "numbered", None, patch);
+                        } else if let (Some(old), Some(new)) =
+                            (args["oldText"].as_str(), args["newText"].as_str())
+                        {
+                            changes.edit(&path, "fragment", old, new);
+                        } else {
+                            changes.push(&path, "write", None, "");
+                        }
+                        sink.emit(changes.output(format!("{call}/changes"), state))
+                            .await?;
+                    }
+                    meta = json!({"call_id":call});
+                    activity::images(&event["result"]["content"], &mut meta);
                     sink.emit(Output::Item(
                         format!("{call}/result"),
                         Kind::ToolResult,

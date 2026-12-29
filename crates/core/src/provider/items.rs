@@ -1,4 +1,4 @@
-use super::{Kind, MAX_TEXT, Output, Sink, State, limited};
+use super::{Kind, MAX_TEXT, Output, Sink, State, activity, limited};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
@@ -18,22 +18,11 @@ fn command_title(item: &Value) -> String {
 
 pub(super) async fn map_item(sink: &Sink, method: &str, p: &Value, turn: &str) -> Result<()> {
     if method == "turn/plan/updated" {
-        let mut text = field(p, "explanation");
-        for step in p["plan"].as_array().into_iter().flatten().take(64) {
-            let mark = match step["status"].as_str() {
-                Some("completed") => "[x]",
-                Some("inProgress") => "[ ] **进行中**",
-                _ => "[ ]",
-            };
-            text.push_str(&format!("\n- {mark} {}", field(step, "step")));
-        }
         return sink
-            .emit(Output::Item(
+            .emit(activity::plan(
                 format!("{turn}/@plan"),
-                Kind::Plan,
-                State::Streaming,
-                text.trim().into(),
-                json!({"title":"执行计划"}),
+                &p["plan"],
+                &field(p, "explanation"),
             ))
             .await;
     }
@@ -114,7 +103,10 @@ pub(super) async fn map_item(sink: &Sink, method: &str, p: &Value, turn: &str) -
             )
         }
         "commandExecution" => {
-            let meta = json!({"call_id":key,"title":command_title(item),"exit_code":item["exitCode"],"duration_ms":item["durationMs"]});
+            let action = &item["commandActions"][0];
+            let meta = json!({"call_id":key,"title":command_title(item),"type":"commandExecution",
+                "activity":field(action,"type"),"path":field(action,"path"), "cwd":field(item,"cwd"),
+                "exit_code":item["exitCode"],"duration_ms":item["durationMs"]});
             sink.emit(Output::Item(
                 key.clone(),
                 Kind::ToolCall,
@@ -137,31 +129,20 @@ pub(super) async fn map_item(sink: &Sink, method: &str, p: &Value, turn: &str) -
             return Ok(());
         }
         "fileChange" => {
-            let mut diff = String::new();
-            let files = item["changes"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            for file in files {
-                if diff.len() >= MAX_TEXT {
-                    break;
-                }
-                if !diff.is_empty() {
-                    diff.push('\n');
-                }
-                diff.push_str(&format!("--- {}\n", field(file, "path")));
-                diff.push_str(file["diff"].as_str().unwrap_or_default());
+            let mut changes = activity::Changes::default();
+            for file in item["changes"].as_array().into_iter().flatten() {
+                let kind = &file["kind"];
+                changes.push(
+                    &field(file, "path"),
+                    kind["type"]
+                        .as_str()
+                        .or_else(|| kind.as_str())
+                        .unwrap_or("update"),
+                    kind["movePath"].as_str(),
+                    file["diff"].as_str().unwrap_or_default(),
+                );
             }
-            let title = match files {
-                [one] => format!("编辑 {}", field(one, "path")),
-                [] => "文件变更".into(),
-                _ => format!("编辑 {} 个文件", files.len()),
-            };
-            (
-                Kind::Diff,
-                limited(&diff, MAX_TEXT),
-                json!({"title":title,"call_id":key}),
-            )
+            return sink.emit(changes.output(key, state)).await;
         }
         "imageGeneration" if done && item["savedPath"].is_string() => (
             Kind::Attachment,
@@ -173,6 +154,7 @@ pub(super) async fn map_item(sink: &Sink, method: &str, p: &Value, turn: &str) -
         | "webSearch"
         | "mcpToolCall"
         | "dynamicToolCall"
+        | "collabToolCall"
         | "collabAgentToolCall"
         | "subAgentActivity"
         | "contextCompaction"
@@ -184,7 +166,9 @@ pub(super) async fn map_item(sink: &Sink, method: &str, p: &Value, turn: &str) -
                 "webSearch" => format!("搜索网页 {}", field(item, "query")),
                 "mcpToolCall" => format!("{} · {}", field(item, "server"), field(item, "tool")),
                 "dynamicToolCall" => format!("调用 {}", field(item, "tool")),
-                "collabAgentToolCall" => format!("协作智能体 · {}", field(item, "tool")),
+                "collabToolCall" | "collabAgentToolCall" => {
+                    format!("协作智能体 · {}", field(item, "tool"))
+                }
                 "subAgentActivity" => format!("智能体 {}", field(item, "agentPath")),
                 "enteredReviewMode" => "开始审查".into(),
                 "exitedReviewMode" => "结束审查".into(),
@@ -205,11 +189,39 @@ pub(super) async fn map_item(sink: &Sink, method: &str, p: &Value, turn: &str) -
             if let Some(e) = item["error"]["message"].as_str() {
                 detail = e.into();
             }
-            (
-                Kind::ToolCall,
-                limited(&detail, MAX_TEXT),
-                json!({"title":title,"type":ty,"duration_ms":item["durationMs"]}),
-            )
+            let mut meta = json!({"title":title,"type":ty,"duration_ms":item["durationMs"]});
+            if matches!(ty, "mcpToolCall" | "dynamicToolCall") {
+                let args = activity::arguments(&item["arguments"]);
+                meta["call_id"] = json!(key);
+                sink.emit(Output::Item(
+                    key.clone(),
+                    Kind::ToolCall,
+                    state,
+                    args,
+                    meta.clone(),
+                ))
+                .await?;
+                activity::images(parts, &mut meta);
+                if done
+                    && (!detail.is_empty()
+                        || meta.get("attachments").is_some()
+                        || meta["images_omitted"] == true)
+                {
+                    sink.emit(Output::Item(
+                        format!("{key}/result"),
+                        Kind::ToolResult,
+                        state,
+                        limited(&detail, MAX_TEXT),
+                        meta,
+                    ))
+                    .await?;
+                }
+                return Ok(());
+            }
+            if ty == "imageView" && done {
+                meta["attachments"] = json!([{"type":"image","path":field(item,"path")}]);
+            }
+            (Kind::ToolCall, limited(&detail, MAX_TEXT), meta)
         }
         _ => return Ok(()),
     };

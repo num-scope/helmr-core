@@ -276,6 +276,7 @@ pub(super) async fn run(
     } = server;
     sink.ready(&thread).await?;
     let mut turn = None::<String>;
+    let mut turn_diff = None;
     let mut interrupt = false;
     let mut requests = HashMap::<String, (Value, bool)>::new();
     let mut starting = None;
@@ -355,7 +356,8 @@ pub(super) async fn run(
                         if !text.is_empty() {
                             input.push(json!({"type":"text","text":text,"text_elements":[]}));
                         }
-                        let mut params = json!({"threadId":thread,"input":input,"model":model});
+                        let mut params =
+                            json!({"threadId":thread,"input":input,"model":model,"summary":"auto"});
                         codex_options(&mut params, &settings, false);
                         if reset_tier {
                             params["serviceTier"] = Value::Null;
@@ -476,6 +478,7 @@ pub(super) async fn run(
             continue;
         }
         if method == "turn/started" && turn.is_none() {
+            turn_diff = None;
             if starting.is_none() {
                 continuing = true;
                 sink.emit(Output::Continuation).await?;
@@ -487,6 +490,16 @@ pub(super) async fn run(
             continue;
         };
         if method == "turn/completed" && p["turn"]["id"] == current {
+            if let Some((diff, truncated)) = turn_diff.take() {
+                sink.emit(Output::Item(
+                    format!("{current}/@review"),
+                    Kind::Diff,
+                    State::Done,
+                    diff,
+                    json!({"title":"本轮变更","aggregate":true,"truncated":truncated}),
+                ))
+                .await?;
+            }
             let (outcome, error) = match p["turn"]["status"].as_str() {
                 Some("completed") => ("completed", None),
                 Some("interrupted") => ("interrupted", None),
@@ -522,6 +535,11 @@ pub(super) async fn run(
             interrupt = false;
             requests.clear();
             sink.emit(Output::End(outcome.into(), error)).await?;
+        } else if p["turnId"] == current && method == "turn/diff/updated" {
+            // The notification replaces the previous turn diff, including a full revert.
+            if let Some(diff) = p["diff"].as_str() {
+                turn_diff = Some((super::limited(diff, MAX_TEXT), diff.len() > MAX_TEXT));
+            }
         } else if p["turnId"] == current {
             items::map_item(sink, method, p, current).await?;
         }

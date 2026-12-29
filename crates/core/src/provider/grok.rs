@@ -1,5 +1,5 @@
 //! Grok Build's stdio ACP transport. The CLI owns auth, tools and session history.
-use super::{AppServer, Input, Output, Sink, attachments, limited, write};
+use super::{AppServer, Input, Output, Sink, activity, attachments, limited, write};
 use crate::{id, ipc::bounded_frame};
 use anyhow::{Context, Result, bail, ensure};
 use helmr_protocol::{Kind, MAX_TEXT, State, Summary};
@@ -195,11 +195,21 @@ impl Permission {
     }
 }
 
+struct Call {
+    id: String,
+    title: String,
+    kind: String,
+    args: String,
+    path: String,
+    changes: Option<activity::Changes>,
+}
+
 #[derive(Default)]
 struct Turn {
+    progress: activity::Progress,
     message: Option<String>,
     plan: Option<String>,
-    calls: HashMap<String, (String, String)>,
+    calls: HashMap<String, Call>,
     permissions: HashMap<String, Permission>,
     stopping: bool,
 }
@@ -219,6 +229,10 @@ impl Turn {
         Ok(())
     }
     async fn update(&mut self, sink: &Sink, u: &Value) -> Result<()> {
+        if u["sessionUpdate"] == "agent_thought_chunk" {
+            return self.progress.start(sink).await;
+        }
+        self.progress.finish(sink).await?;
         match u["sessionUpdate"].as_str().unwrap_or("") {
             "agent_message_chunk" if u["content"]["type"] == "text" => {
                 if let Some(delta) = u["content"]["text"].as_str().filter(|s| !s.is_empty()) {
@@ -231,26 +245,10 @@ impl Turn {
                 }
             }
             "plan" => {
-                let entries = u["entries"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|entry| {
-                        let check = if entry["status"] == "completed" {
-                            "x"
-                        } else {
-                            " "
-                        };
-                        Some(format!("- [{check}] {}", entry["content"].as_str()?))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                sink.emit(Output::Item(
+                sink.emit(activity::plan(
                     self.plan.get_or_insert_with(id).clone(),
-                    Kind::Plan,
-                    State::Done,
-                    limited(&entries, MAX_TEXT),
-                    json!({}),
+                    &u["entries"],
+                    "",
                 ))
                 .await?;
             }
@@ -259,27 +257,51 @@ impl Turn {
                     return Ok(());
                 };
                 self.finish_text(sink, "commentary").await?;
-                let (call, title) = self
-                    .calls
-                    .entry(key.into())
-                    .or_insert_with(|| (id(), "Grok".into()));
+                let call = self.calls.entry(key.into()).or_insert_with(|| Call {
+                    id: id(),
+                    title: "Grok".into(),
+                    kind: String::new(),
+                    args: String::new(),
+                    path: String::new(),
+                    changes: None,
+                });
                 if let Some(name) = u["title"].as_str() {
-                    *title = limited(name, 256)
+                    call.title = limited(name, 256);
+                }
+                if let Some(kind) = u["kind"].as_str() {
+                    call.kind = limited(kind, 64);
+                }
+                if !u["rawInput"].is_null() {
+                    call.args = activity::arguments(&u["rawInput"]);
+                }
+                if let Some(path) = u["locations"][0]["path"].as_str() {
+                    call.path = limited(path, 1024);
+                }
+                if let Some(changes) = activity::Changes::from_acp(&u["content"]) {
+                    call.changes = Some(changes);
                 }
                 let state = match u["status"].as_str() {
                     Some("completed") => State::Done,
                     Some("failed") => State::Failed,
                     _ => State::Streaming,
                 };
-                let meta = json!({"call_id":call,"title":title});
+                let meta = json!({"call_id":call.id,"title":call.title,"activity":call.kind,"path":call.path,"type":"acp"});
                 sink.emit(Output::Item(
-                    call.clone(),
+                    call.id.clone(),
                     Kind::ToolCall,
                     state,
-                    title.clone(),
-                    meta.clone(),
+                    call.args.clone(),
+                    meta,
                 ))
                 .await?;
+                if state == State::Done
+                    && let Some(changes) = call.changes.take()
+                {
+                    sink.emit(changes.output(format!("{}/changes", call.id), state))
+                        .await?;
+                }
+                let mut meta = json!({"call_id":call.id});
+                activity::images(&u["content"], &mut meta);
                 let text = u["content"]
                     .as_array()
                     .into_iter()
@@ -288,9 +310,12 @@ impl Turn {
                     .filter_map(|v| v["content"]["text"].as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                if !text.is_empty() {
+                if !text.is_empty()
+                    || meta.get("attachments").is_some()
+                    || meta["images_omitted"] == true
+                {
                     sink.emit(Output::Item(
-                        format!("{call}/result"),
+                        format!("{}/result", call.id),
                         Kind::ToolResult,
                         state,
                         limited(&text, MAX_TEXT),
@@ -411,6 +436,7 @@ pub(super) async fn run(
                     && !t.stopping
                     && let Some(request) = Permission::parse(&msg)
                 {
+                    t.progress.finish(sink).await?;
                     let action = id();
                     t.permissions.insert(action.clone(), request);
                     let call = &params["toolCall"];
@@ -446,6 +472,7 @@ pub(super) async fn run(
             } else {
                 bail!("Grok 未正常完成请求，请检查登录和模型配置")
             };
+            t.progress.finish(sink).await?;
             t.finish_text(sink, "final_answer").await?;
             sink.emit(Output::End(status.into(), None)).await?;
         }
