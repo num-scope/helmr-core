@@ -30,11 +30,17 @@ pub async fn run(home: &Path, fake: bool) -> Result<()> {
         .open(home.join("holder.lock"))?;
     lock.try_lock()
         .context("another daemon owns the providers")?;
-    let exe = std::env::current_exe()?;
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let independent = update::independent(home, &exe);
+    if independent {
+        update::prune_bundled(home);
+    }
     let mut engine = exe.clone();
     let mut previous = None;
     update::schedule(home);
-    let mut holder = Holder::new(fake);
+    // Every engine this holder starts comes from its own executable or a
+    // verified release in the same private directory.
+    let mut holder = Holder::new(fake, independent);
     let mut failures = VecDeque::<Instant>::new();
     let signal = local::shutdown_signal();
     tokio::pin!(signal);

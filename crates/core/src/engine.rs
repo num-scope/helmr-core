@@ -74,6 +74,7 @@ pub struct Engine {
     runtimes: HashMap<String, Live>,
     holder_pid: u32,
     holder_version: String,
+    desktop_independent: bool,
     holder_steer: bool,
     limits: lifecycle::Limits,
     pending: HashMap<String, (usize, usize)>,
@@ -147,6 +148,7 @@ impl Engine {
             agents: crate::agents::Executables::load(&dir, host.fake)?,
             holder_pid: host.holder_pid,
             holder_version: host.holder_version,
+            desktop_independent: host.desktop_independent,
             holder_steer: host.steer,
             limits,
             pending: HashMap::new(),
@@ -411,6 +413,7 @@ impl Engine {
             Command::BotDelete { id, revision } => self.change_bot(None, Some((id, revision))),
             Command::Status {} => Ok(
                 json!({"pid":std::process::id(),"holder_pid":self.holder_pid,
+                    "desktop_independent":self.desktop_independent,
                     "version":env!("CARGO_PKG_VERSION"),"holder_version":self.holder_version,
                     "protocol":helmr_protocol::VERSION,"sessions":self.sessions.len(),"running":self.runtimes.len(),
                     "sleeping":self.sleeping_count(),"agent_memory_bytes":self.limits.memory_bytes,

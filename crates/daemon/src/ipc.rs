@@ -32,7 +32,7 @@ pub async fn connection(
             } else {
                 Ok(
                     json!({"protocol":VERSION,"version":env!("CARGO_PKG_VERSION"),
-                "max_frame":MAX_FRAME,"max_text":MAX_TEXT,"features":["history","watch","replay","workspace","machine","attachment.put"]}),
+                "max_frame":MAX_FRAME,"max_text":MAX_TEXT,"features":["history","watch","replay","workspace","machine","attachment.put","ssh_bundle"]}),
                 )
             }
         }
@@ -47,10 +47,15 @@ pub async fn connection(
     if gateway {
         let first = timeout(Duration::from_secs(5), frame(&mut read, &mut buf)).await??;
         let request: Request = serde_json::from_slice(&first)?;
-        let Command::MachineOpen { host, install } = request.command else {
+        let Command::MachineOpen {
+            host,
+            install,
+            bundle,
+        } = request.command
+        else {
             bail!("expected machine.open");
         };
-        return crate::ssh::tunnel(read, write, request.id, host, install, tx).await;
+        return crate::ssh::tunnel(read, write, request.id, host, install, bundle, tx).await;
     }
     let client = id();
     let (out, mut rx) = mpsc::channel::<Vec<u8>>(256);

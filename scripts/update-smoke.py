@@ -185,15 +185,46 @@ with tempfile.TemporaryDirectory(prefix="hm-up-", dir="/tmp" if sys.platform == 
         copy = root / f"download/v{old}" / payload.name
         copy.parent.mkdir()
         shutil.copy2(daemon, copy)
+        if os.name != "nt":
+            ssh = root / "fake-ssh"
+            ssh.write_text("""#!/bin/sh
+for arg do last="$arg"; done
+echo "${last##* }" > "$HELMR_HOME/ssh-version"
+echo "HELMR/1 missing x86_64-unknown-linux-musl"
+""")
+            ssh.chmod(0o700)
+            env["HELMR_SSH"] = str(ssh)
+        started = call("daemon", "start")
+        assert started["desktop_independent"], started
+        working = call("create", "fake", tmp)["id"]
+        waiting = call("create", "fake", tmp)["id"]
+        call("send", working, "/wait")
+        call("send", waiting, "/approve")
+        call("daemon", "stop-if-idle", fail=True)
         subprocess.run(preserve, env=env, check=True)
+        # Remove the old installation, then reconnect using the new client's binaries.
+        shutil.rmtree(base)
         cli = binaries / cli.name
+        after = call("status")
+        assert after["pid"] == started["pid"] and after["holder_pid"] == started["holder_pid"]
+        states = {s["id"]: s["status"] for s in call("sessions")["sessions"]}
+        assert states == {working: "working", waiting: "blocked"}, states
+        if os.name != "nt":
+            remote = binaries / "cores/x86_64-unknown-linux-musl/helmr-core"
+            remote.parent.mkdir(parents=True)
+            remote.touch()
+            probe = subprocess.run([cli, "--host", "test", "sessions"], env=env, capture_output=True, timeout=15)
+            assert b"requires installation" in probe.stderr, probe.stderr
+            assert (home / "ssh-version").read_text().strip() == new
+        call("close", waiting)
+        call("close", working)
         retained = next(home.glob("core-updates-*/retained.json"))
         retained.rename(home / "saved")
         assert call("version")["installed"] == new
         (home / "saved").rename(retained)
         kept = call("version")
         assert kept["bundled"] == new and kept["installed"] == old and kept["checked_at"] is None
-        assert call("daemon", "start")["version"] == old
+        assert call("daemon", "restart")["version"] == old
         assert call("update", "--check")["running"] == old
         assert call("update")["running"] == new
         print("Desktop-only upgrade, stale cache rejection and explicit Core update verified")

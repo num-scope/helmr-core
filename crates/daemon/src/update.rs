@@ -93,12 +93,7 @@ impl Release {
             meta.is_file() && meta.len() == self.size,
             "Core 文件大小不符"
         );
-        let mut hash = Sha256::new();
-        io::copy(&mut fs::File::open(path)?, &mut hash)?;
-        ensure!(
-            format!("{:x}", hash.finalize()) == self.sha256,
-            "Core 文件校验失败"
-        );
+        ensure!(digest(path)? == self.sha256, "Core 文件校验失败");
         Ok(())
     }
 
@@ -141,6 +136,72 @@ fn read_feed(path: &Path) -> Result<(Vec<u8>, Release)> {
 pub fn selected(home: &Path) -> Option<PathBuf> {
     let dir = directory(home);
     active(&dir).map(|(_, release)| release.path(&dir))
+}
+
+fn digest(path: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+pub fn independent(home: &Path, exe: &Path) -> bool {
+    enabled()
+        && directory(home)
+            .canonicalize()
+            .is_ok_and(|dir| exe.parent() == Some(&dir))
+}
+
+/// Launch both long-lived processes outside the replaceable desktop bundle.
+/// This local copy never participates in signed update selection or retention.
+pub fn launcher(home: &Path) -> Result<Option<PathBuf>> {
+    if !enabled() {
+        return Ok(None);
+    }
+    let exe = env::current_exe()?.canonicalize()?;
+    helmr_core::private_dir(home)?;
+    let dir = directory(home);
+    helmr_core::private_dir(&dir)?;
+    if independent(home, &exe) {
+        return Ok(None);
+    }
+    if let Some(next) = selected(home) {
+        return Ok(Some(next));
+    }
+    let target = dir.join(format!("bundled-{BUILD}{}", env::consts::EXE_SUFFIX));
+    let expected = digest(&exe)?;
+    if !fs::symlink_metadata(&target).is_ok_and(|m| m.is_file())
+        || !digest(&target).is_ok_and(|hash| hash == expected)
+    {
+        let mut file = NamedTempFile::new_in(&dir)?;
+        io::copy(&mut fs::File::open(&exe)?, &mut file)?;
+        file.as_file().sync_all()?;
+        ensure!(
+            digest(file.path())? == expected,
+            "Core copy verification failed"
+        );
+        publish_binary(file, &target)?;
+    }
+    Ok(Some(target))
+}
+
+// Only the exclusive holder can retire old local copies. The signed releases
+// have their own lifecycle, including rollback and retention.
+pub fn prune_bundled(home: &Path) {
+    let Ok(entries) = fs::read_dir(directory(home)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(version) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("bundled-"))
+            .and_then(|name| name.strip_suffix(env::consts::EXE_SUFFIX))
+            && version != BUILD
+            && Version::parse(version).is_ok()
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn active(dir: &Path) -> Option<(Vec<u8>, Release)> {
@@ -204,6 +265,17 @@ fn fetch(_: &str, _: &str, _: u64, _: &mut impl Write) -> Result<()> {
     anyhow::bail!("SSH 后台由桌面端单独部署")
 }
 
+fn publish_binary(file: NamedTempFile, target: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    file.persist(target)?;
+    Ok(())
+}
+
 fn stage(dir: &Path, release: &Release) -> Result<()> {
     let target = release.path(dir);
     if release.validate(&target).is_err() {
@@ -215,13 +287,7 @@ fn stage(dir: &Path, release: &Release) -> Result<()> {
         }
         file.as_file().sync_all()?;
         release.validate(file.path())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.as_file()
-                .set_permissions(fs::Permissions::from_mode(0o700))?;
-        }
-        file.persist(&target)?;
+        publish_binary(file, &target)?;
     }
     // Test the actual executable before asking a running engine to exit.
     let mut cmd = std::process::Command::new(&target);

@@ -162,6 +162,13 @@ pub enum Completions {
     Commands(Vec<AgentCommand>),
 }
 
+/// The local client's SSH payloads can change while the gateway stays alive.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SshBundle {
+    pub version: String,
+    pub core: PathBuf,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", deny_unknown_fields)]
 pub enum Command {
@@ -250,6 +257,8 @@ pub enum Command {
         host: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         install: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle: Option<SshBundle>,
     },
     #[serde(rename = "workspace.git")]
     Git {

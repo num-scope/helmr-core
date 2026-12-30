@@ -44,6 +44,8 @@ pub(crate) struct Welcome {
     #[serde(default)]
     pub holder_version: String,
     #[serde(default)]
+    pub desktop_independent: bool,
+    #[serde(default)]
     pub steer: bool,
     pub fake: bool,
     pub live: HashMap<String, Live>,
@@ -123,12 +125,13 @@ pub struct Holder {
 }
 
 impl Holder {
-    pub fn new(fake: bool) -> Self {
+    pub fn new(fake: bool, desktop_independent: bool) -> Self {
         let (tx, events) = mpsc::channel(64);
         Self {
             manifest: Welcome {
                 holder_pid: std::process::id(),
                 holder_version: env!("CARGO_PKG_VERSION").into(),
+                desktop_independent,
                 steer: true,
                 fake,
                 live: HashMap::new(),

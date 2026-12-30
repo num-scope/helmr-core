@@ -28,7 +28,18 @@ pub(super) async fn open(
     socket: &mut BufReader<LocalStream>,
     host: &str,
     install: Option<String>,
+    ssh_bundle: bool,
 ) -> io::Result<Option<InstallRequest>> {
+    // Old gateways reject unknown fields. Use the client's bundle only when
+    // supported and leave custom installations in control of their payloads.
+    let bundle = if ssh_bundle && std::env::var_os("HELMR_CORE").is_none() {
+        core_path().map(|core| helmr_protocol::SshBundle {
+            version: updates::BUNDLED_VERSION.into(),
+            core,
+        })
+    } else {
+        None
+    };
     write(
         socket,
         &Request {
@@ -36,6 +47,7 @@ pub(super) async fn open(
             command: Command::MachineOpen {
                 host: host.into(),
                 install,
+                bundle,
             },
         },
     )

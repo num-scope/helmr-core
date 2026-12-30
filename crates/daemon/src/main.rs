@@ -60,17 +60,28 @@ fn main() -> Result<()> {
     let home = helmr_protocol::home().context("missing home directory")?;
     ensure!(home.is_absolute(), "HELMR_HOME must be absolute");
     if command == "daemon"
-        && let Some(next) = update::selected(&home)
+        && let Some(next) = update::launcher(&home).unwrap_or_else(|err| {
+            eprintln!("Cannot prepare a separate Core executable: {err}");
+            None
+        })
     {
         let mut cmd = std::process::Command::new(next);
-        cmd.args(env::args_os().skip(1));
+        cmd.current_dir(&home).args(env::args_os().skip(1));
         update::inherit_bundle(&mut cmd)?;
         #[cfg(unix)]
-        return Err(cmd.exec().into());
+        let err = cmd.exec();
         #[cfg(windows)]
-        {
-            ensure!(cmd.status()?.success(), "updated daemon failed to start");
-            return Ok(());
+        let err = match cmd.status() {
+            Ok(status) => {
+                ensure!(status.success(), "updated daemon failed to start");
+                return Ok(());
+            }
+            Err(err) => err,
+        };
+        // A noexec home can still run the bundled daemon. Desktop updates will
+        // use the idle-only path because the holder remains in the bundle.
+        if err.kind() != std::io::ErrorKind::PermissionDenied {
+            return Err(err.into());
         }
     }
     let runtime = tokio::runtime::Builder::new_current_thread()

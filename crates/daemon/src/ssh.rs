@@ -1,5 +1,5 @@
 //! SSH startup and optional, user-approved installation of a bundled core.
-use helmr_protocol::workspace::valid_host;
+use helmr_protocol::{SshBundle, workspace::valid_host};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -14,18 +14,13 @@ use tokio::{
     time::timeout,
 };
 
-fn bundle_version() -> String {
-    std::env::var("HELMR_BUNDLED_VERSION")
-        .ok()
-        .filter(|v| semver::Version::parse(v).is_ok())
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into())
-}
 const SCRIPT: &str = include_str!("remote.sh");
 
 /// Issued only after the target has reported that it needs a core. The host
 /// and platform stay bound to this request until the caller accepts it.
 pub struct InstallRequest {
     pub(crate) host: String,
+    bundle: SshBundle,
     target: &'static str,
     platform: &'static str,
     incompatible: bool,
@@ -35,17 +30,13 @@ impl InstallRequest {
     fn approval(&self) -> String {
         format!(
             "{}:{}:{}:{}",
-            self.host,
-            bundle_version(),
-            self.target,
-            self.incompatible
+            self.host, self.bundle.version, self.target, self.incompatible
         )
     }
     fn binary(&self) -> io::Result<File> {
-        let exe = std::env::var_os("HELMR_BUNDLED_CORE")
-            .map(PathBuf::from)
-            .unwrap_or(std::env::current_exe()?);
-        let parent = exe
+        let parent = self
+            .bundle
+            .core
             .parent()
             .ok_or_else(|| io::Error::other("找不到应用目录"))?;
         let path = if parent.join("cores").is_dir() {
@@ -73,7 +64,11 @@ impl InstallRequest {
         io::copy(&mut binary, &mut sha)?;
         binary.rewind()?;
         let digest = format!("{:x}", sha.finalize());
-        let mut cmd = command(&self.host, &format!(" {} {digest}", self.target))?;
+        let mut cmd = command(
+            &self.host,
+            &self.bundle.version,
+            &format!(" {} {digest}", self.target),
+        )?;
         cmd.stdin(Stdio::from(binary)).stdout(Stdio::null());
         let status = timeout(Duration::from_secs(120), cmd.status())
             .await
@@ -86,7 +81,7 @@ impl InstallRequest {
     }
 }
 
-fn command(host: &str, args: &str) -> io::Result<Command> {
+fn command(host: &str, version: &str, args: &str) -> io::Result<Command> {
     if !valid_host(host) {
         return Err(io::Error::other("请输入 SSH Host 别名或 user@host"));
     }
@@ -95,8 +90,10 @@ fn command(host: &str, args: &str) -> io::Result<Command> {
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| "ssh".into());
     let mut cmd = Command::new(program);
-    // Only compile-time literals, an allowlisted target and a hex digest
-    // enter the remote shell command. The host remains a separate SSH argument.
+    // The version enters the remote shell. Accept only a strict semver token.
+    if semver::Version::parse(version).is_err() {
+        return Err(io::Error::other("无效的 Core 版本"));
+    }
     let script = SCRIPT.replace("\r\n", "\n").replace('\'', "'\\''");
     cmd.args([
         "-T",
@@ -111,7 +108,7 @@ fn command(host: &str, args: &str) -> io::Result<Command> {
         "--",
         host,
     ])
-    .arg(format!("sh -c '{script}' helmr {}{args}", bundle_version()))
+    .arg(format!("sh -c '{script}' helmr {version}{args}"))
     .kill_on_drop(true)
     .stderr(Stdio::null());
     Ok(cmd)
@@ -137,14 +134,14 @@ pub(super) enum Remote {
     NeedsInstall(InstallRequest),
 }
 
-pub(super) async fn open(host: &str) -> io::Result<Remote> {
-    timeout(Duration::from_secs(25), probe(host))
+async fn open(host: &str, bundle: &SshBundle) -> io::Result<Remote> {
+    timeout(Duration::from_secs(25), probe(host, bundle))
         .await
         .map_err(|_| io::Error::other("检测远端 helmr-core 超时，请检查 SSH 连接"))?
 }
 
-async fn probe(host: &str) -> io::Result<Remote> {
-    let mut child = command(host, "")?
+async fn probe(host: &str, bundle: &SshBundle) -> io::Result<Remote> {
+    let mut child = command(host, &bundle.version, "")?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -182,6 +179,7 @@ async fn probe(host: &str) -> io::Result<Remote> {
         }
         let request = InstallRequest {
             host: host.into(),
+            bundle: bundle.clone(),
             target,
             platform,
             incompatible,
@@ -210,16 +208,30 @@ pub async fn tunnel(
     id: serde_json::Value,
     host: String,
     approval: Option<String>,
+    bundle: Option<SshBundle>,
     runtime: helmr_core::Runtime,
 ) -> anyhow::Result<()> {
     use helmr_core::{failure, response};
     use serde_json::json;
     use tokio::io::AsyncWriteExt;
+    let bundle = match bundle {
+        Some(bundle) => {
+            anyhow::ensure!(bundle.core.is_absolute(), "invalid Core path");
+            bundle
+        }
+        None => SshBundle {
+            core: std::env::var_os("HELMR_BUNDLED_CORE")
+                .map(PathBuf::from)
+                .unwrap_or(std::env::current_exe()?),
+            version: std::env::var("HELMR_BUNDLED_VERSION")
+                .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").into()),
+        },
+    };
     let connect = async {
-        match open(&host).await? {
+        match open(&host, &bundle).await? {
             Remote::NeedsInstall(request) if approval.as_ref() == Some(&request.approval()) => {
                 request.install().await?;
-                open(&host).await
+                open(&host, &bundle).await
             }
             r => Ok(r),
         }
@@ -235,7 +247,7 @@ pub async fn tunnel(
         Ok(Remote::Ready(stream)) => stream,
         Ok(Remote::NeedsInstall(request)) => {
             let info = json!({"approval": request.approval(), "platform":request.platform,
-                "incompatible":request.incompatible,"directory":format!("~/.local/share/helmr/core/{}", bundle_version())});
+                "incompatible":request.incompatible,"directory":format!("~/.local/share/helmr/core/{}", bundle.version)});
             writer.write_all(&response(id, Ok(info))).await?;
             return Ok(());
         }

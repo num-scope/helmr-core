@@ -243,7 +243,7 @@ async fn connect(
         (stream, std::fs::read_to_string(home.join("core.token"))?)
     };
     let mut socket = BufReader::new(stream);
-    let local = handshake(
+    let (local, ssh_bundle) = handshake(
         &mut socket,
         token,
         if host.is_empty() {
@@ -257,10 +257,10 @@ async fn connect(
     if host.is_empty() {
         return Ok(Connection::Ready(socket, local));
     }
-    if let Some(request) = gateway::open(&mut socket, host, install).await? {
+    if let Some(request) = gateway::open(&mut socket, host, install, ssh_bundle).await? {
         return Ok(Connection::NeedsInstall(request));
     }
-    let version = handshake(&mut socket, String::new(), "helmr-relay").await?;
+    let (version, _) = handshake(&mut socket, String::new(), "helmr-relay").await?;
     Ok(Connection::Ready(socket, version))
 }
 
@@ -268,7 +268,7 @@ async fn handshake(
     socket: &mut BufReader<LocalStream>,
     token: String,
     client: &str,
-) -> io::Result<Option<String>> {
+) -> io::Result<(Option<String>, bool)> {
     let hello = Request {
         id: json!(0),
         command: Command::Hello {
@@ -296,7 +296,10 @@ async fn handshake(
                     .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
         })
         .map(str::to_owned);
-    Ok(version)
+    let ssh_bundle = response["result"]["features"]
+        .as_array()
+        .is_some_and(|features| features.iter().any(|f| f == "ssh_bundle"));
+    Ok((version, ssh_bundle))
 }
 
 async fn write(socket: &mut BufReader<LocalStream>, req: &Request) -> io::Result<()> {
