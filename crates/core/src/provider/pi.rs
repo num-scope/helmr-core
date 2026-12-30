@@ -21,7 +21,7 @@ fn prompt(text: String, paths: Vec<String>) -> Result<Value> {
     Ok(json!({"id":id(),"type":"prompt","message":text,"images":images}))
 }
 
-fn visible(message: &Value) -> String {
+pub(super) fn visible(message: &Value) -> String {
     let content = &message["content"];
     if let Some(text) = content.as_str() {
         return text.into();
@@ -92,8 +92,11 @@ async fn rpc(
     write(stdin, msg.clone()).await?;
     timeout(Duration::from_secs(30), async {
         loop {
-            let line = bounded_frame(stdout, buf, RPC_FRAME).await?;
-            let mut reply: Value = serde_json::from_slice(&line)?;
+            let mut reply: Value = if msg["type"] == "get_messages" {
+                super::history::pi(stdout).await?
+            } else {
+                serde_json::from_slice(&bounded_frame(stdout, buf, RPC_FRAME).await?)?
+            };
             // No turn is available to own an interactive prompt during setup.
             if dialog(&reply) {
                 write(stdin, cancel(&reply["id"])).await?;

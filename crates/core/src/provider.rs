@@ -4,6 +4,7 @@ pub(crate) use codex::review;
 mod driver;
 pub(crate) use driver::{DRIVERS, capabilities, driver};
 mod grok;
+mod history;
 pub(crate) mod native;
 mod pi;
 use crate::{holder::Event, id};

@@ -31,10 +31,14 @@ impl AppServer {
         )
         .await?;
         loop {
-            let mut msg: Value = serde_json::from_slice(
-                &crate::ipc::bounded_frame(&mut self.stdout, &mut self.buf, 32 * 1024 * 1024)
-                    .await?,
-            )?;
+            let mut msg: Value = if method == "thread/turns/list" {
+                super::history::codex(&mut self.stdout).await?
+            } else {
+                serde_json::from_slice(
+                    &crate::ipc::bounded_frame(&mut self.stdout, &mut self.buf, 32 * 1024 * 1024)
+                        .await?,
+                )?
+            };
             if msg.get("method").is_some() {
                 ensure!(
                     msg.get("id").is_none(),
