@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -24,8 +25,13 @@ for (const target of platforms) {
   const bytes = await readFile(file)
   if (!bytes.length || bytes.length > 128 * 1024 * 1024) throw new Error('Invalid Core size')
   const sha256 = createHash('sha256').update(bytes).digest('hex')
-  assets[platform] = { size: bytes.length, sha256 }
-  await copyFile(file, join(out, name))
+  // Keep the raw executable for older updaters and direct downloads.
+  const raw = join(out, name)
+  await copyFile(file, raw)
+  execFileSync('xz', ['--threads=1', '-6', '--keep', raw])
+  const archive = await readFile(raw + '.xz')
+  const xz = { size: archive.length, sha256: createHash('sha256').update(archive).digest('hex') }
+  assets[platform] = { size: bytes.length, sha256, xz }
 }
 await writeFile(join(out, 'core-release.json'), JSON.stringify({
   version: tag.slice(1), protocol: generation, publicKey, assets,

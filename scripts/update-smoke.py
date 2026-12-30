@@ -27,7 +27,8 @@ with tempfile.TemporaryDirectory(prefix="hm-up-", dir="/tmp" if sys.platform == 
           HELMR_UPDATE_PUBLIC_KEY: publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('base64')
         }))
     """]))
-    env = dict(os.environ, HELMR_HOME=str(home), HELMR_FAKE="1",
+    # Keep debug assertions for loopback HTTP without compressing debug symbols four times.
+    env = dict(os.environ, HELMR_HOME=str(home), HELMR_FAKE="1", CARGO_PROFILE_DEV_DEBUG="0",
                HELMR_CORE_UPDATE_URL=f"http://127.0.0.1:{server.server_port}",
                HELMR_UPDATE_PUBLIC_KEY=keys["HELMR_UPDATE_PUBLIC_KEY"])
     env.pop("HELMR_CORE", None)
@@ -81,7 +82,8 @@ with tempfile.TemporaryDirectory(prefix="hm-up-", dir="/tmp" if sys.platform == 
     payload = root / f"download/v{new}/helmr-core-{target}{suffix}"
     feed.parent.mkdir(parents=True)
     payload.parent.mkdir(parents=True)
-    shutil.copy2(source / payload.name, payload)
+    index = json.loads((source / "core-release.json").read_text())
+    asset = index["assets"][target]
     if len(sys.argv) == 2:
         # Paired desktop CI exercises the real signer with this run's throwaway key.
         signer = Path(sys.argv[1]).resolve(strict=True)
@@ -90,9 +92,11 @@ with tempfile.TemporaryDirectory(prefix="hm-up-", dir="/tmp" if sys.platform == 
         feed.write_bytes((root / "target/core-feeds" / feed.name).read_bytes())
     else:
         # Standalone Core CI needs neither the desktop checkout nor a release secret.
-        index = json.loads((source / "core-release.json").read_text())
-        feed.write_text(sign(new, index["assets"][target]))
+        feed.write_text(sign(new, asset))
     original = feed.read_bytes()
+    # Serve only the archive for this update, then test a raw-only legacy feed.
+    archive = payload.with_name(payload.name + ".xz")
+    assert json.loads(json.loads(original)["feed"])["xz"] == asset["xz"]
     try:
         (home / "core-update-mode").write_text("off")
         initial = call("version")
@@ -108,10 +112,12 @@ with tempfile.TemporaryDirectory(prefix="hm-up-", dir="/tmp" if sys.platform == 
         check = call("update", "--check")
         assert check["available"] == new and check["running"] == old, check
         assert check["checked_at"] and call("version")["checked_at"] == check["checked_at"]
-        payload.write_bytes(b"invalid")
+        shutil.copy2(source / archive.name, archive)
+        with archive.open("r+b") as f:
+            f.write(b"invalid")
         call("update", fail=True)
         assert call("status")["pid"] == started["pid"]
-        shutil.copy2(source / payload.name, payload)
+        shutil.copy2(source / archive.name, archive)
         updated = call("update")
         assert updated["running"] == new and updated["holder"] == old, updated
         assert call("status")["holder_pid"] == started["holder_pid"]
@@ -136,6 +142,9 @@ with tempfile.TemporaryDirectory(prefix="hm-up-", dir="/tmp" if sys.platform == 
         print(f"Core {old} -> {new}, live session and idle holder handoff verified", flush=True)
 
         # A new home with no desktop. Notify must only cache the signed offer.
+        archive.unlink()
+        shutil.copy2(source / payload.name, payload)
+        feed.write_text(sign(new, dict(size=asset["size"], sha256=asset["sha256"])))
         home = root / "headless"
         home.mkdir(mode=0o700)
         env["HELMR_HOME"] = str(home)

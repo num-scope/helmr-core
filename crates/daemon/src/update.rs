@@ -39,11 +39,18 @@ struct Envelope {
 }
 
 #[derive(Deserialize)]
+struct Archive {
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
 struct Release {
     version: String,
     protocol: u32,
     size: u64,
     sha256: String,
+    xz: Option<Archive>,
 }
 
 impl Release {
@@ -57,12 +64,15 @@ impl Release {
             .context("Core 更新签名无效")?;
         let release: Release = serde_json::from_str(&envelope.feed)?;
         let v = Version::parse(&release.version)?;
+        let valid_hash = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
         ensure!(
             v.pre.is_empty()
                 && v.build.is_empty()
                 && (1..=LIMIT).contains(&release.size)
-                && release.sha256.len() == 64
-                && release.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                && valid_hash(&release.sha256)
+                && release.xz.as_ref().is_none_or(|a| {
+                    (1..release.size).contains(&a.size) && valid_hash(&a.sha256)
+                }),
             "Core 更新清单无效"
         );
         Ok(release)
@@ -90,6 +100,34 @@ impl Release {
             "Core 文件校验失败"
         );
         Ok(())
+    }
+
+    fn download(&self, file: &mut NamedTempFile) -> Result<()> {
+        let base = "https://github.com/num-scope/helmr-core/releases";
+        let path = format!(
+            "download/v{}/helmr-core-{}{}",
+            self.version,
+            platform(),
+            env::consts::EXE_SUFFIX
+        );
+        #[cfg(not(target_env = "musl"))]
+        if let Some(archive) = &self.xz {
+            use std::io::Read;
+
+            // Authenticate the compressed bytes before decoding. The executable
+            // is checked separately in stage(), just like a raw download.
+            let mut bytes = Vec::new();
+            fetch(base, &format!("{path}.xz"), archive.size, &mut bytes)?;
+            ensure!(
+                bytes.len() as u64 == archive.size
+                    && format!("{:x}", Sha256::digest(&bytes)) == archive.sha256,
+                "Core 压缩包校验失败"
+            );
+            let decoder = lzma_rust2::XzReader::new_mem_limit(&bytes[..], false, 16 * 1024);
+            io::copy(&mut decoder.take(self.size + 1), file)?;
+            return Ok(());
+        }
+        fetch(base, &path, self.size, file)
     }
 }
 
@@ -173,17 +211,7 @@ fn stage(dir: &Path, release: &Release) -> Result<()> {
         if release.version == BUILD && release.validate(&env::current_exe()?).is_ok() {
             io::copy(&mut fs::File::open(env::current_exe()?)?, &mut file)?;
         } else {
-            fetch(
-                "https://github.com/num-scope/helmr-core/releases",
-                &format!(
-                    "download/v{}/helmr-core-{}{}",
-                    release.version,
-                    platform(),
-                    env::consts::EXE_SUFFIX
-                ),
-                release.size,
-                &mut file,
-            )?;
+            release.download(&mut file)?;
         }
         file.as_file().sync_all()?;
         release.validate(file.path())?;
