@@ -1341,3 +1341,82 @@ fn chats_share_a_daily_directory_and_survive_restart() {
     }
     daemon.stop();
 }
+
+#[test]
+fn automation_runs_and_handoff_survive_restart() {
+    let mut daemon = Daemon::new();
+    daemon.start();
+    let mut c = daemon.connect();
+    let bot = c.call(
+        "bot.save",
+        json!({"bot":{"name":"Inspect","provider":"fake","memory":"old"}}),
+    )["bots"][0]
+        .clone();
+    assert!(bot.get("memory").is_none());
+    let other = c.call(
+        "bot.save",
+        json!({"bot":{"name":"Review","provider":"fake"}}),
+    )["bots"][1]
+        .clone();
+    let step = json!({"bot":bot["id"],"folder":daemon.home,"prompt":"inspect"});
+    let mut next = step.clone();
+    next["after"] = json!([0]);
+    next["prompt"] = json!("review");
+    let board=c.call("work.update",json!({"action":{"op":"save","revision":0,"rule":{
+        "name":"Weekly","trigger":"schedule","schedule":"0 9 * * 1-5","zone":"Asia/Shanghai","steps":[step,next]
+    }}}));
+    let rule = &board["rules"][0];
+    assert!(rule["next"].is_u64());
+    c.call(
+        "work.update",
+        json!({"action":{"op":"run","revision":board["revision"],"id":rule["id"]}}),
+    );
+    let completed = |c: &mut Client| {
+        for _ in 0..180 {
+            let b = c.call("work.update", json!({"action":{"op":"list"}}));
+            if b["tasks"][0]["reported"] == true {
+                assert_eq!(b["tasks"][0]["runs"][1]["state"], "done", "{b}");
+                return b;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        panic!("task not finished")
+    };
+    let b = completed(&mut c);
+    let task = &b["tasks"][0];
+    assert!(
+        task["runs"][1]["result"]
+            .as_str()
+            .unwrap()
+            .contains("inspect")
+    );
+    c.call("work.update",json!({"action":{"op":"update","id":task["id"],"revision":b["revision"],"change":{"transfer":{"index":1,"bot":other["id"],"note":"verify"}}}}));
+    let b = completed(&mut c);
+    assert_eq!(
+        b["tasks"][0]["runs"][1]["previous"][0],
+        task["runs"][1]["session"]
+    );
+    daemon.stop();
+    daemon.start();
+    let b = daemon
+        .connect()
+        .call("work.update", json!({"action":{"op":"list"}}));
+    assert_eq!(b["tasks"][0]["id"], task["id"]);
+    assert_eq!(b["tasks"][0]["runs"][1]["step"]["bot"], other["id"]);
+    let mut c = daemon.connect();
+    let repair=c.call("work.update",json!({"action":{"op":"update","id":task["id"],"revision":b["revision"],"change":{"repair_step":{"index":0,"bot":bot["id"],"prompt":"fix"}}}}));
+    let child = &repair["tasks"][0];
+    assert_eq!(child["source"], task["id"]);
+    assert_eq!(
+        child["runs"][0]["step"]["folder"],
+        task["runs"][0]["step"]["folder"]
+    );
+    assert_eq!(
+        child["context"],
+        format!(
+            "[Step 1]\n{}",
+            task["runs"][0]["result"].as_str().unwrap().trim()
+        )
+    );
+    daemon.stop();
+}
