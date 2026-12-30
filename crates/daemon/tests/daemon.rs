@@ -1310,3 +1310,34 @@ read -r _
     assert_ne!(c.call("core.resources", json!({}))["agents"][0]["pid"], pid);
     daemon.stop();
 }
+
+#[test]
+fn chats_share_a_daily_directory_and_survive_restart() {
+    let mut daemon = Daemon::new();
+    daemon.start();
+    let root = daemon.home.join("My Chats");
+    let mut client = daemon.connect();
+    let create =
+        |op: &str| json!({"op_id":op,"provider":"fake","cwd":"","chat":{"daily":{"root":root}}});
+    let first = client.call("session.create", create("one"));
+    let cwd = PathBuf::from(first["cwd"].as_str().unwrap());
+    assert!(cwd.is_dir());
+    assert_eq!(cwd.parent(), Some(root.as_path()));
+    let day = cwd.file_name().unwrap().to_str().unwrap();
+    assert_eq!(day.len(), 10);
+    assert_eq!(day.split('-').map(str::len).collect::<Vec<_>>(), [4, 2, 2]);
+    assert_eq!(first["chat"], true);
+    let other = client.call("session.create", create("two"));
+    assert_eq!(first["cwd"], other["cwd"]);
+    client.send(&first["id"], "msg", "Hello");
+    daemon.stop();
+    daemon.start();
+    let mut client = daemon.connect();
+    let sessions = client.call("session.list", json!({}));
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 2);
+    for session in sessions["sessions"].as_array().unwrap() {
+        assert_eq!(session["chat"], true);
+        assert_eq!(session["cwd"], first["cwd"]);
+    }
+    daemon.stop();
+}
