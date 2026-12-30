@@ -552,6 +552,7 @@ impl Engine {
         let mut executable = None;
         let mut input = None;
         let mut origin = None;
+        let mut fork_from = None;
         let cmd = if let Command::OpenThread {
             handle,
             op_id,
@@ -570,7 +571,7 @@ impl Engine {
             }) {
                 return Ok(Ok(json!(j.info)));
             }
-            origin = Some((row.reference, row.title));
+            origin = Some((Some(row.reference), row.title));
             Command::Create {
                 op_id,
                 provider: row.provider,
@@ -581,6 +582,34 @@ impl Engine {
                     permission_mode: Some(mode),
                     ..Default::default()
                 }),
+                instructions: None,
+                bot: None,
+            }
+        } else if let Command::ForkThread { op_id, source } = cmd {
+            let Some(j) = self.sessions.get(&source) else {
+                return Ok(Err(failure("not_found", "unknown session")));
+            };
+            let s = &j.info.summary;
+            if s.provider != "codex"
+                || !s.open_elsewhere
+                || s.status != Status::Failed
+                || j.thread.is_none()
+            {
+                return Ok(Err(unsupported()));
+            }
+            // A failed fork must never resume or write to its parent.
+            fork_from = j.thread.clone();
+            origin = Some((
+                None,
+                format!("分支 · {}", s.title.as_deref().unwrap_or("Codex")),
+            ));
+            Command::Create {
+                op_id,
+                provider: s.provider.clone(),
+                cwd: s.cwd.clone(),
+                model: s.model.clone(),
+                model_source: s.model_source.clone(),
+                settings: Some(s.settings.clone()),
                 instructions: None,
                 bot: None,
             }
@@ -718,6 +747,7 @@ impl Engine {
                 settings,
                 title: None,
                 status: Status::Idle,
+                open_elsewhere: false,
                 seq: 0,
                 active_turn_id: None,
                 pending_count: 0,
@@ -735,7 +765,8 @@ impl Engine {
             j.instructions = instructions;
             if let Some((reference, title)) = origin {
                 importing = true;
-                j.thread = Some(reference);
+                j.thread = reference;
+                j.info.capabilities.resume &= j.thread.is_some();
                 j.info.summary.title = Some(title);
                 j.status(Status::Working);
             } else {
@@ -838,6 +869,9 @@ impl Engine {
                     turn_id,
                     ..
                 } => {
+                    if j.info.summary.open_elsewhere {
+                        return Ok(Err(failure("open_elsewhere", "此会话已在其他地方打开")));
+                    }
                     if let Some(id) = &j.info.summary.bot_id
                         && (!self.bots_enabled
                             || !self.bots.iter().any(|b| b.id == *id && !b.paused))
@@ -1043,6 +1077,7 @@ impl Engine {
                     json!({})
                 }
                 Command::Close { .. } => {
+                    j.info.summary.open_elsewhere = false;
                     j.finish("interrupted", Status::Closed, None);
                     j.binding = None;
                     json!({})
@@ -1093,8 +1128,11 @@ impl Engine {
                 summary: Box::new(j.info.summary.clone()),
                 executable,
                 instructions: j.instructions.clone(),
-                thread: j.thread.clone(),
-                importing,
+                source: provider::Source {
+                    thread: j.thread.clone(),
+                    importing,
+                    fork_from,
+                },
             }
             .send()?;
             self.runtimes.insert(
@@ -1119,6 +1157,7 @@ impl Engine {
     fn output(&mut self, key: &str, output: Output) -> Result<()> {
         let j = self.sessions.get_mut(key).unwrap();
         let mut next = None;
+        let mut send_snapshot = false;
         match output {
             Output::Continuation => {
                 if j.info.summary.status != Status::Idle {
@@ -1156,30 +1195,25 @@ impl Engine {
                 j.commit(None)?;
                 return Ok(());
             }
+            Output::OpenElsewhere => {
+                send_snapshot =
+                    !j.info.summary.open_elsewhere && j.info.summary.active_turn_id.is_none();
+                j.info.summary.open_elsewhere = true;
+                j.binding = None;
+                j.finish("failed", Status::Failed, None);
+            }
             Output::Ready {
                 reference,
                 imported,
             } => {
+                j.info.summary.open_elsewhere = false;
                 j.thread = Some(reference);
                 j.info.capabilities.resume = true;
                 if j.info.summary.status == Status::Working
                     && j.info.summary.active_turn_id.is_none()
                 {
                     j.status(Status::Idle);
-                    if !imported {
-                        return self.commit(key, None);
-                    }
-                    let snapshot = event_bytes(&Event {
-                        event: "session.snapshot".into(),
-                        data: json!(j.snapshot()),
-                    });
-                    for client in self
-                        .clients
-                        .values()
-                        .filter(|client| client.subscriptions.contains(key))
-                    {
-                        let _ = client.out.try_send(snapshot.clone());
-                    }
+                    send_snapshot = imported;
                 } else {
                     j.status(j.info.summary.status);
                 }
@@ -1188,6 +1222,7 @@ impl Engine {
                 return self.sleep_agent(key);
             }
             Output::Exit(message) => {
+                j.info.summary.open_elsewhere = false;
                 j.finish("failed", Status::Failed, Some(message));
                 j.binding = None;
             }
@@ -1272,6 +1307,19 @@ impl Engine {
                     return Ok(());
                 }
                 return self.commit(key, None);
+            }
+        }
+        if send_snapshot {
+            let snapshot = event_bytes(&Event {
+                event: "session.snapshot".into(),
+                data: json!(j.snapshot()),
+            });
+            for client in self
+                .clients
+                .values()
+                .filter(|c| c.subscriptions.contains(key))
+            {
+                let _ = client.out.try_send(snapshot.clone());
             }
         }
         // The receipt, dequeue and next turn are durable before another provider call.

@@ -1115,6 +1115,94 @@ fn workspace_is_versioned_shared_and_durable() {
 }
 
 #[test]
+fn busy_codex_thread_can_be_forked_or_retried_manually() {
+    let mut daemon = Daemon::new();
+    let exe = daemon.home.join("codex");
+    fs::write(daemon.home.join("config.toml"), "model = \"test-model\"\n").unwrap();
+    fs::write(&exe, r#"#!/bin/sh
+set -eu
+read -r _
+echo '{"id":1,"result":{}}'
+read -r _
+read -r request
+case "$request" in
+    *thread/list*) printf '{"id":2,"result":{"data":[{"id":"original","cwd":"%s"}]}}\n' "$HELMR_HOME"; exit ;;
+    *thread/resume*'"threadId":"original"'*)
+        if [ ! -f "$HELMR_HOME/released" ]; then
+            echo '{"id":2,"error":{"code":-32600,"message":"thread original already has an active writer"}}'
+            read -r request
+            case "$request" in *thread/turns/list*'"threadId":"original"'*) ;; *) exit 1 ;; esac
+            echo '{"id":3,"result":{"data":[{"items":[{"type":"agentMessage","text":"previous reply"}]}]}}'
+            exit
+        fi
+        echo '{"id":2,"result":{"thread":{"id":"original"},"approvalPolicy":"on-request","sandbox":{"type":"readOnly"}}}' ;;
+    *thread/fork*'"threadId":"original"'*)
+        echo '{"id":2,"result":{"thread":{"id":"branch"},"approvalPolicy":"on-request","sandbox":{"type":"readOnly"}}}'
+        read -r request
+        case "$request" in *thread/turns/list*'"threadId":"branch"'*) ;; *) exit 1 ;; esac
+        echo '{"id":3,"result":{"data":[{"items":[{"type":"agentMessage","text":"previous reply"}]}]}}'
+        read -r _
+        exit ;;
+    *) exit 1 ;;
+esac
+read -r request
+case "$request" in *turn/start*) ;; *) exit 1 ;; esac
+echo '{"id":3,"result":{"turn":{"id":"next"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"original","turn":{"id":"next","status":"completed"}}}'
+read -r _
+"#).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    daemon.start();
+    let mut c = daemon.connect();
+    let list = c.call(
+        "provider.threads",
+        json!({"provider":"codex","folders":[daemon.home]}),
+    );
+    let info = c.call(
+        "session.open_thread",
+        json!({
+            "op_id":"open","handle":list["items"][0]["handle"],"permission_mode":"read-only"
+        }),
+    );
+    let session = &info["id"];
+    let mut snap = c.snapshot(session);
+    if snap["info"]["open_elsewhere"] != true {
+        snap = c.event("session.snapshot");
+    }
+    assert_eq!(snap["info"]["open_elsewhere"], true);
+    assert_eq!(snap["info"]["status"], "failed");
+    assert_eq!(snap["items"][0]["text"], "previous reply");
+    let denied = c.request(
+        "message.send",
+        json!({
+            "session":session,"mode":"start","op_id":"busy","text":"do not send"
+        }),
+    );
+    assert_eq!(denied["error"]["code"], "open_elsewhere");
+    let fork = c.call("session.fork", json!({"op_id":"fork","source":session}));
+    assert_ne!(fork["id"], *session);
+    let mut branch = c.snapshot(&fork["id"]);
+    if branch["info"]["status"] == "working" {
+        branch = c.event("session.snapshot");
+    }
+    assert_eq!(branch["info"]["status"], "idle");
+    assert_eq!(branch["items"][0]["text"], "previous reply");
+    assert_ne!(branch["info"]["open_elsewhere"], true);
+
+    fs::write(daemon.home.join("released"), "").unwrap();
+    let mut c = daemon.connect();
+    assert_eq!(c.snapshot(session)["info"]["open_elsewhere"], true);
+    c.call("session.resume", json!({"op_id":"retry","session":session}));
+    while c.event("session.status")["status"] != "idle" {}
+    let ready = c.snapshot(session);
+    assert_ne!(ready["info"]["open_elsewhere"], true);
+    assert_eq!(ready["items"].as_array().unwrap().len(), 1);
+    c.send(session, "next", "hello");
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    daemon.stop();
+}
+
+#[test]
 fn hosted_codex_survives_engine_loss_then_sleeps_and_resumes() {
     let mut daemon = Daemon::new();
     let exe = daemon.home.join("codex");

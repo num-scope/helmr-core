@@ -38,6 +38,7 @@ pub enum Output {
     Continuation,
     Commands(Vec<helmr_protocol::AgentCommand>),
     Ready { reference: String, imported: bool },
+    OpenElsewhere,
     Transcript(Vec<(Kind, String)>),
     Delta(String, Kind, String),
     Item(String, Kind, State, String, Value),
@@ -58,8 +59,17 @@ impl Drop for Runtime {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Source {
+    pub thread: Option<String>,
+    pub importing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_from: Option<String>,
+}
+
 struct Sink {
     importing: bool,
+    fork_from: Option<String>,
     session: String,
     generation: String,
     tx: mpsc::Sender<Event>,
@@ -102,18 +112,18 @@ impl Sink {
     }
 }
 
-pub fn spawn(
+pub(crate) fn spawn(
     tx: mpsc::Sender<Event>,
     generation: String,
     summary: helmr_protocol::Summary,
     executable: Option<PathBuf>,
     instructions: Option<String>,
-    thread: Option<String>,
-    importing: bool,
+    source: Source,
 ) -> Runtime {
     let (commands, rx) = mpsc::channel(16);
     let sink = Sink {
-        importing,
+        importing: source.importing,
+        fork_from: source.fork_from,
         session: summary.id.clone(),
         generation,
         tx,
@@ -122,7 +132,7 @@ pub fn spawn(
         let result = match (driver(&summary.provider), executable) {
             (Some(driver), Some(path)) => {
                 driver
-                    .run(&sink, rx, path, summary, instructions, thread)
+                    .run(&sink, rx, path, summary, instructions, source.thread)
                     .await
             }
             (None, None) if summary.provider == "fake" => fake(&sink, rx).await,

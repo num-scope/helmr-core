@@ -369,6 +369,7 @@ impl Journal {
         };
         self.emit("session.status", json!({
             "status":self.info.summary.status,"active_turn_id":self.info.summary.active_turn_id,
+            "open_elsewhere":self.info.summary.open_elsewhere,
             "pending_count":self.info.summary.pending_count,"capabilities":self.info.capabilities,"model":self.info.summary.model,
             "model_source":self.info.summary.model_source, "settings":self.info.summary.settings
         }));

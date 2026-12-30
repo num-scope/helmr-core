@@ -216,6 +216,8 @@ pub enum Command {
     },
     #[serde(rename = "provider.preview")]
     Preview { handle: String },
+    #[serde(rename = "session.fork")]
+    ForkThread { op_id: String, source: String },
     #[serde(rename = "workspace.complete")]
     Complete {
         cwd: String,
@@ -438,6 +440,8 @@ pub struct Summary {
     pub settings: RunSettings,
     pub title: Option<String>,
     pub status: Status,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open_elsewhere: bool,
     pub seq: u64,
     pub active_turn_id: Option<String>,
     pub pending_count: usize,

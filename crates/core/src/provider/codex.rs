@@ -5,6 +5,15 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 use tokio::{process::Command, sync::mpsc, time::timeout};
 
+#[derive(Debug)]
+struct ActiveWriter;
+
+impl std::fmt::Display for ActiveWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("此会话已在其他地方打开")
+    }
+}
+
 impl AppServer {
     pub(super) async fn start(
         path: PathBuf,
@@ -46,10 +55,21 @@ impl AppServer {
                 );
                 continue;
             }
-            ensure!(
-                msg["id"] == id && msg.get("error").is_none(),
-                "Codex rejected {method}"
-            );
+            ensure!(msg["id"] == id, "unexpected Codex response during {method}");
+            if !msg["error"].is_null() {
+                let error = &msg["error"];
+                let message = error["message"].as_str().unwrap_or_default().trim();
+                if method == "thread/resume"
+                    && error["code"] == -32600
+                    && message.ends_with("already has an active writer")
+                {
+                    return Err(anyhow::Error::msg(ActiveWriter));
+                }
+                if !message.is_empty() {
+                    bail!("Codex rejected {method}: {}", super::limited(message, 512));
+                }
+                bail!("Codex rejected {method}");
+            }
             return Ok(msg["result"].take());
         }
     }
@@ -242,6 +262,30 @@ fn turn_input(text: String, paths: Vec<String>) -> Vec<Value> {
     input
 }
 
+async fn import_history(server: &mut AppServer, sink: &Sink, thread: &str) -> Result<()> {
+    let mut cursor = Value::Null;
+    loop {
+        let page = server
+            .request(
+                3,
+                "thread/turns/list",
+                json!({
+                    "threadId":thread,"cursor":cursor,"limit":8,"deferImages":true,
+                    "sortDirection":"asc","itemsView":"full"
+                }),
+            )
+            .await?;
+        let turns = page["data"].as_array().context("无法读取 Codex 历史对话")?;
+        sink.emit(Output::Transcript(super::native::codex_messages(turns)))
+            .await?;
+        if page["nextCursor"].is_null() || page["nextCursor"] == cursor {
+            break;
+        }
+        cursor = page["nextCursor"].clone();
+    }
+    Ok(())
+}
+
 pub(super) async fn run(
     sink: &Sink,
     mut rx: mpsc::Receiver<Input>,
@@ -269,12 +313,17 @@ pub(super) async fn run(
     if let Some(instructions) = instructions {
         params["developerInstructions"] = json!(instructions);
     }
-    if let Some(reference) = resume {
-        method = "thread/resume";
+    if let Some(reference) = sink.fork_from.as_ref().or(resume.as_ref()) {
+        method = if sink.fork_from.is_some() {
+            params["deferGoalContinuation"] = json!(true);
+            "thread/fork"
+        } else {
+            "thread/resume"
+        };
         params["threadId"] = json!(reference);
         params["excludeTurns"] = json!(true);
     }
-    let (server, thread) = timeout(Duration::from_secs(30), async {
+    let connection = timeout(Duration::from_secs(30), async {
         let mut server = AppServer::start(
             path,
             std::path::Path::new(&cwd),
@@ -283,11 +332,20 @@ pub(super) async fn run(
         .await?;
         sink.emit(Output::Process(server._child.id().context("Codex exited")?))
             .await?;
-        let expected = params["threadId"].clone();
-        if !expected.is_null() && settings.permission_mode.as_deref() == Some("native") {
+        if method != "thread/start" && settings.permission_mode.as_deref() == Some("native") {
             native_permissions(&mut server, &mut params).await?;
         }
-        let result = server.request(2, method, params.clone()).await?;
+        let result = match server.request(2, method, params.clone()).await {
+            Err(e) if e.is::<ActiveWriter>() => {
+                if sink.importing {
+                    let thread = resume.as_deref().context("invalid thread id")?;
+                    import_history(&mut server, sink, thread).await?;
+                }
+                sink.emit(Output::OpenElsewhere).await?;
+                return Ok(None);
+            }
+            result => result?,
+        };
         if let Some(source) = &model_source
             && let Some(actual) = result["modelProvider"]
                 .as_str()
@@ -303,8 +361,12 @@ pub(super) async fn run(
             .context("invalid thread id")?
             .to_owned();
         ensure!(
-            expected.is_null() || expected == thread,
+            resume.as_ref().is_none_or(|id| id == &thread),
             "Codex 返回了其他会话"
+        );
+        ensure!(
+            !thread.is_empty() && sink.fork_from.as_ref() != Some(&thread),
+            "Codex 未创建独立的聊天分支"
         );
         confirm_permissions(&mut server, &thread, &params, &result).await?;
         if sink.importing {
@@ -315,32 +377,16 @@ pub(super) async fn run(
                 sink.emit(Output::Transcript(super::native::codex_messages(turns)))
                     .await?;
             } else {
-                let mut cursor = Value::Null;
-                loop {
-                    let page = server
-                        .request(
-                            3,
-                            "thread/turns/list",
-                            json!({
-                                "threadId":thread,"cursor":cursor,"limit":8,"deferImages":true,
-                                "sortDirection":"asc","itemsView":"full"
-                            }),
-                        )
-                        .await?;
-                    let turns = page["data"].as_array().context("无法读取 Codex 历史对话")?;
-                    sink.emit(Output::Transcript(super::native::codex_messages(turns)))
-                        .await?;
-                    if page["nextCursor"].is_null() || page["nextCursor"] == cursor {
-                        break;
-                    }
-                    cursor = page["nextCursor"].clone();
-                }
+                import_history(&mut server, sink, &thread).await?;
             }
         }
-        Ok::<_, anyhow::Error>((server, thread))
+        Ok::<_, anyhow::Error>(Some((server, thread)))
     })
     .await
     .context("Codex initialization timeout")??;
+    let Some((server, thread)) = connection else {
+        return Ok(());
+    };
     let AppServer {
         _group,
         _child,

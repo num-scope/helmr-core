@@ -66,8 +66,8 @@ pub(crate) enum Control {
         summary: Box<Summary>,
         executable: Option<PathBuf>,
         instructions: Option<String>,
-        thread: Option<String>,
-        importing: bool,
+        #[serde(flatten)]
+        source: provider::Source,
     },
     Send(String, Input),
     Release(String),
@@ -157,8 +157,7 @@ impl Holder {
                 summary,
                 executable,
                 instructions,
-                thread,
-                importing,
+                source,
             } => {
                 let session = summary.id.clone();
                 self.release(&session);
@@ -168,8 +167,7 @@ impl Holder {
                     *summary,
                     executable,
                     instructions,
-                    thread,
-                    importing,
+                    source,
                 );
                 self.tasks.insert(session.clone(), task);
                 self.manifest.live.insert(
