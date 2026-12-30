@@ -213,8 +213,16 @@ pub(super) fn codex_messages(turns: &[Value]) -> Vec<(Kind, String)> {
                 (Kind::User, blocks.join("\n"))
             }
             Some("agentMessage") => {
+                let questions = super::items::message_questions(item);
+                // Imported transcripts have no phase metadata to fold progress into steps.
+                if item["phase"] == "commentary"
+                    && item["delivery"] != "async"
+                    && questions.is_empty()
+                {
+                    continue;
+                }
                 let mut lines = vec![item["text"].as_str().unwrap_or_default().to_owned()];
-                for q in super::items::message_questions(item) {
+                for q in questions {
                     lines.push(q["question"].as_str().unwrap().to_owned());
                     for option in q["options"].as_array().into_iter().flatten() {
                         lines.push(format!("- {}", option["label"].as_str().unwrap()));
@@ -229,4 +237,28 @@ pub(super) fn codex_messages(turns: &[Value]) -> Vec<(Kind, String)> {
         }
     }
     messages
+}
+
+#[test]
+fn codex_history_skips_progress_but_keeps_replies_and_questions() {
+    let turn = json!({"items": [
+        {"type":"userMessage","content":[{"type":"text","text":"Review"}]},
+        {"type":"agentMessage","phase":"commentary","text":"Checking files"},
+        {"type":"commandExecution","command":"ls"},
+        {"type":"agentMessage","phase":"commentary","text":"Reading results","questions":[]},
+        {"type":"agentMessage","phase":"commentary","delivery":"async","text":"One update"},
+        {"type":"agentMessage","phase":"commentary","questions":[{"title":"Proceed?","options":["Yes"]}]},
+        {"type":"agentMessage","phase":"final_answer","text":"Done"},
+        {"type":"agentMessage","text":"Legacy reply"}
+    ]});
+    assert_eq!(
+        codex_messages(&[turn]),
+        vec![
+            (Kind::User, "Review".into()),
+            (Kind::Assistant, "One update".into()),
+            (Kind::Assistant, "Proceed?\n- Yes".into()),
+            (Kind::Assistant, "Done".into()),
+            (Kind::Assistant, "Legacy reply".into()),
+        ]
+    );
 }
