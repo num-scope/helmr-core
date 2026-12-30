@@ -236,6 +236,7 @@ impl Engine {
                 Err(invalid("已有任务正在处理，已跳过本次运行"))
             } else {
                 match self.write(Command::Create {
+                    chat: None,
                     op_id: op.clone(),
                     provider: b.provider,
                     cwd: b.folder,

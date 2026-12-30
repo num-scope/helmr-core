@@ -8,8 +8,8 @@ use crate::{
 };
 use anyhow::Result;
 use helmr_protocol::{
-    Command, Error, Event, Kind, MAX_FRAME, MAX_QUEUED, MAX_TEXT, Request, Session, State, Status,
-    Summary,
+    ChatLocation, Command, Error, Event, Kind, MAX_FRAME, MAX_QUEUED, MAX_TEXT, Request, Session,
+    State, Status, Summary,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -90,6 +90,27 @@ pub struct Engine {
 }
 
 type Reply = Result<Value, Error>;
+
+fn chat_directory(root: &str) -> Result<String, Error> {
+    let root = if root.is_empty() {
+        helmr_protocol::default_chat_root().ok_or_else(|| invalid("Cannot locate Documents"))?
+    } else {
+        PathBuf::from(root)
+    };
+    if !root.is_absolute() {
+        return Err(invalid("Chat folder must be an absolute path"));
+    }
+    let date = time::OffsetDateTime::now_local()
+        .map_err(|_| invalid("Cannot determine local date"))?
+        .date();
+    let path = root.join(date.to_string());
+    let cwd = path
+        .to_str()
+        .filter(|s| s.len() <= 4096)
+        .ok_or_else(|| invalid("Invalid chat folder"))?;
+    std::fs::create_dir_all(&path).map_err(|e| failure("chat_folder", &format!("{cwd}: {e}")))?;
+    Ok(cwd.to_owned())
+}
 
 fn invalid(message: &str) -> Error {
     failure("invalid_params", message)
@@ -444,7 +465,7 @@ impl Engine {
                     providers.push(json!({"id":"fake","name":"Fake","available":true,"capabilities":provider::capabilities("fake")}));
                 }
                 Ok(
-                    json!({"providers":providers,"completions":true,"codex_commands":true,"native_history":true,"provider_settings":true}),
+                    json!({"providers":providers,"completions":true,"codex_commands":true,"native_history":true,"provider_settings":true,"projectless_chats":true}),
                 )
             }
             Command::Operation { op_id } => Ok(self.operations.get(&op_id).map_or(
@@ -573,6 +594,7 @@ impl Engine {
             }
             origin = Some((Some(row.reference), row.title));
             Command::Create {
+                chat: None,
                 op_id,
                 provider: row.provider,
                 cwd: row.cwd,
@@ -604,6 +626,7 @@ impl Engine {
                 format!("分支 · {}", s.title.as_deref().unwrap_or("Codex")),
             ));
             Command::Create {
+                chat: s.chat.then_some(ChatLocation::Existing),
                 op_id,
                 provider: s.provider.clone(),
                 cwd: s.cwd.clone(),
@@ -639,6 +662,7 @@ impl Engine {
             }
         }
         let result = if let Command::Create {
+            chat,
             provider,
             cwd,
             mut model,
@@ -649,6 +673,18 @@ impl Engine {
             ..
         } = cmd
         {
+            let is_chat = chat.is_some();
+            let cwd = if let Some(ChatLocation::Daily { root }) = chat {
+                if !cwd.is_empty() {
+                    return Ok(Err(invalid("daily chat conflicts with cwd")));
+                }
+                match chat_directory(&root) {
+                    Ok(path) => path,
+                    Err(e) => return Ok(Err(e)),
+                }
+            } else {
+                cwd
+            };
             executable = self.agents.resolve(&provider);
             if executable.is_none() && !(provider == "fake" && self.fake) {
                 return Ok(Err(failure(
@@ -736,6 +772,7 @@ impl Engine {
             }
             let created_at = now();
             let summary = Summary {
+                chat: is_chat,
                 id: key.clone(),
                 bot_id,
                 bot_name,

@@ -181,6 +181,7 @@ fn command(name: &str, args: &ArgMatches, remote: bool) -> Result<Command> {
                 "supply a remote project directory with --host"
             );
             Command::Create {
+                chat: None,
                 op_id: op(),
                 provider: value("AGENT"),
                 cwd: directory(cwd.unwrap_or("."), remote)?,

@@ -86,6 +86,15 @@ pub struct Bot {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatLocation {
+    /// Use the host's date at creation time. An empty root selects Documents/Helmr.
+    Daily { root: String },
+    /// Forked chats and delegated tasks retain their existing working directory.
+    Existing,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BotRef {
     pub id: String,
     pub revision: u64,
@@ -282,6 +291,8 @@ pub enum Command {
     },
     #[serde(rename = "session.create")]
     Create {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<ChatLocation>,
         op_id: String,
         provider: String,
         cwd: String,
@@ -431,6 +442,8 @@ pub struct Summary {
     pub bot_name: Option<String>,
     #[serde(default)]
     pub bot_home: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat: bool,
     pub provider: String,
     pub cwd: String,
     pub model: Option<String>,
@@ -525,4 +538,10 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue: Vec<QueuedMessage>,
     pub before: Option<u64>,
+}
+
+pub fn default_chat_root() -> Option<std::path::PathBuf> {
+    dirs::document_dir()
+        .or_else(|| std::env::home_dir().map(|home| home.join("Documents")))
+        .map(|documents| documents.join("Helmr"))
 }
