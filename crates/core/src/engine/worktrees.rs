@@ -55,7 +55,10 @@ impl Engine {
         action: Action,
         branches: bool,
     ) {
-        if self.git_jobs >= 8 || self.removing.is_some() && !matches!(action, Action::Scan) {
+        if self.work.applying
+            || self.git_jobs >= 8
+            || self.removing.is_some() && !matches!(action, Action::Scan)
+        {
             self.reply_git(&key, id, Err(failure("busy", "Git 正忙，请稍后刷新")));
             return;
         }

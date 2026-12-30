@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 pub mod git;
+pub mod work;
 pub mod workspace;
 
 pub const MAX_ATTACHMENTS: usize = 8;
@@ -237,6 +238,14 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
     },
+    #[serde(rename = "work.diff")]
+    WorkDiff {
+        task: String,
+        index: usize,
+        apply: Option<String>,
+    },
+    #[serde(rename = "work.update")]
+    Work { action: Box<work::Action> },
     #[serde(rename = "bot.list")]
     Bots {},
     #[serde(rename = "bot.enable")]

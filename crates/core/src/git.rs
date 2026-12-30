@@ -23,7 +23,7 @@ pub fn execute(space: &str, action: Action, with_branches: bool) -> Result<Loade
         with_branches,
     })
 }
-fn git(dir: &str, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     #[cfg(windows)]
     {

@@ -24,6 +24,7 @@ mod bots;
 mod completions;
 mod lifecycle;
 mod machines;
+mod work;
 mod workspace;
 mod worktrees;
 pub enum Exit {
@@ -35,6 +36,8 @@ pub enum Exit {
 pub enum EngineMsg {
     UpgradeHolder,
     Schedule,
+    Work(work::Signal),
+    DiffDone(String, Value, Reply),
     GitDone(
         String,
         Value,
@@ -83,6 +86,7 @@ pub struct Engine {
     tx: mpsc::Sender<EngineMsg>,
     bots: Vec<helmr_protocol::Bot>,
     bots_enabled: bool,
+    work: work::Hub,
     timer: Option<tokio::task::JoinHandle<()>>,
     git_jobs: usize,
     removing: Option<PathBuf>,
@@ -177,6 +181,7 @@ impl Engine {
             reaper: None,
             bots,
             bots_enabled,
+            work: work::Hub::load(&dir)?,
             registry: workspace::load(&dir)?,
             timer: None,
             git_jobs: 0,
@@ -205,10 +210,17 @@ impl Engine {
             });
         }
         self.arm_schedule();
+        self.start_work();
         self.arm_reaper();
         while let Some(msg) = rx.blocking_recv() {
             match msg {
                 EngineMsg::UpgradeHolder => upgrade = true,
+                EngineMsg::Work(signal) => self.advance_work(signal)?,
+                EngineMsg::DiffDone(key, rid, result) => {
+                    self.git_jobs -= 1;
+                    self.work.applying = false;
+                    self.reply_git(&key, rid, result)
+                }
                 EngineMsg::Schedule => self.due_bots()?,
                 EngineMsg::Reap => self.reap()?,
                 EngineMsg::Flush => {
@@ -251,7 +263,11 @@ impl Engine {
                     );
                 }
                 EngineMsg::Disconnect(key) => {
-                    self.clients.remove(&key);
+                    if self.clients.remove(&key).is_some_and(|c| c.watch)
+                        && !self.clients.values().any(|c| c.watch)
+                    {
+                        self.work.disconnected = true;
+                    }
                 }
                 EngineMsg::Request(key, request) => {
                     if !self.clients.contains_key(&key) {
@@ -293,6 +309,10 @@ impl Engine {
                     }
                     if let Command::Complete { cwd, source } = request.command {
                         self.complete(self.clients[&key].out.clone(), request.id, cwd, source);
+                        continue;
+                    }
+                    if let Command::WorkDiff { task, index, apply } = request.command {
+                        self.work_diff(key, request.id, task, index, apply);
                         continue;
                     }
                     if let Command::Git {
@@ -369,6 +389,7 @@ impl Engine {
             }
             !notify || !client.watch || client.out.try_send(changed.clone()).is_ok()
         });
+        self.work.observe(j, &events, self.bots_enabled);
         if notify {
             self.broadcast_activity(true);
         }
@@ -428,7 +449,10 @@ impl Engine {
             Command::MachineOpen { .. } => {
                 Err(invalid("machine.open requires a dedicated connection"))
             }
-            Command::Bots {} => Ok(json!({"bots":self.bots,"enabled":self.bots_enabled})),
+            Command::Work { action } => self.work_action(*action),
+            Command::Bots {} => {
+                Ok(json!({"bots":self.bots,"enabled":self.bots_enabled,"work":true}))
+            }
             Command::BotEnable { enabled } => self.enable_bots(enabled),
             Command::BotSave { bot } => self.change_bot(Some(*bot), None),
             Command::BotDelete { id, revision } => self.change_bot(None, Some((id, revision))),
@@ -479,6 +503,9 @@ impl Engine {
                 status,
                 cwd,
             } => {
+                if watch && !client.watch && self.bots_enabled {
+                    self.work.reconnect()
+                }
                 client.watch |= watch;
                 let mut entries: Vec<_> = self
                     .sessions
@@ -547,6 +574,10 @@ impl Engine {
     }
 
     fn write(&mut self, cmd: Command) -> Result<Reply> {
+        self.write_in(cmd, false)
+    }
+
+    fn write_in(&mut self, cmd: Command, managed_tree: bool) -> Result<Reply> {
         let payload = json!(cmd);
         let params = &payload["params"];
         let op_id = params["op_id"].as_str().unwrap_or("");
@@ -706,7 +737,7 @@ impl Engine {
                 if !self.bots_enabled
                     || b.paused
                     || b.provider != provider
-                    || (!b.folder.is_empty() && cwd != b.folder)
+                    || (!managed_tree && !b.folder.is_empty() && cwd != b.folder)
                     || model.is_some()
                     || model_source.is_some()
                     || instructions.is_some()

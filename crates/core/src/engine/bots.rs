@@ -52,6 +52,7 @@ impl Engine {
         };
         save().map_err(|e| failure("storage", &e.to_string()))?;
         self.bots = bots;
+        self.work.sync_bots(&self.bots);
         self.bots_enabled = enabled;
         self.arm_schedule();
         let event = event_bytes(&Event {
@@ -69,6 +70,7 @@ impl Engine {
         remove: Option<(String, u64)>,
     ) -> Reply {
         let mut bots = self.bots.clone();
+        let deleted = remove.as_ref().map(|(id, _)| id.clone());
         if let Some((id, revision)) = remove {
             let Some(index) = bots
                 .iter()
@@ -170,7 +172,11 @@ impl Engine {
                 bots.push(bot);
             }
         }
-        self.store_bots(bots, self.bots_enabled)
+        let reply = self.store_bots(bots, self.bots_enabled)?;
+        if let Some(id) = deleted {
+            self.remove_automation_owner(&id)?;
+        }
+        Ok(reply)
     }
 
     pub(super) fn arm_schedule(&mut self) {
