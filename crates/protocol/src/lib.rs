@@ -76,7 +76,6 @@ pub struct Bot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_source: Option<ModelSource>,
     pub instructions: String,
-    pub memory: String,
     pub folder: String,
     pub paused: bool,
     pub task: String,

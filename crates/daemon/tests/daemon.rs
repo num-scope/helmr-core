@@ -382,7 +382,7 @@ echo '{"id":1,"result":{}}'
 expect '"initialized"'
 expect '"thread/start"'
 case "$line" in *'"modelProvider":"alternate"'*) ;; *) exit 1 ;; esac
-case "$line" in *'"developerInstructions"'*'Review only'*'use rust'*) ;; *) exit 1 ;; esac
+case "$line" in *'use rust'*) exit 1 ;; *'"developerInstructions"'*'Review only'*) ;; *) exit 1 ;; esac
 case "$line" in *'"model":"test-model"'*) ;; *) exit 1 ;; esac
 echo '{"id":2,"result":{"thread":{"id":"thread"},"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"readOnly"}}}'
 expect '"turn/start"'

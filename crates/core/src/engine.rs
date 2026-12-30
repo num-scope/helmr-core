@@ -726,12 +726,7 @@ impl Engine {
                 bot_home = link.home;
                 model = (!b.model.is_empty()).then(|| b.model.clone());
                 model_source = b.model_source.clone();
-                let mut text = b.instructions.clone();
-                if !b.memory.is_empty() {
-                    text.push_str("\n\nBot memory:\n");
-                    text.push_str(&b.memory);
-                }
-                instructions = (!text.is_empty()).then_some(text);
+                instructions = (!b.instructions.is_empty()).then(|| b.instructions.clone());
             }
             let mut settings = settings.unwrap_or_default();
             let capabilities = capabilities(&provider, self.holder_steer);

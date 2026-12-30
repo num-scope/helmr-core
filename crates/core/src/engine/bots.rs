@@ -85,16 +85,15 @@ impl Engine {
                 || bot.group.len() > 128
                 || bot.avatar.len() > 32
                 || bot.task.len() > MAX_TEXT
-                || bot.instructions.len() + bot.memory.len() + 16 > 16 * 1024
+                || bot.instructions.len() > 16 * 1024
                 || bot.model.len() > 256
                 || bot.model.contains(char::is_whitespace)
                 || bot.model.contains(char::is_control)
                 || bot.folder.len() > 4096
                 || bot.instructions.contains('\0')
-                || bot.memory.contains('\0')
                 || !matches!(bot.every_minutes, 0 | 60 | 1440 | 10080)
             {
-                return Err(invalid("请检查 Bot 名称、模型、记忆与任务长度"));
+                return Err(invalid("请检查 Bot 名称、模型、指令与任务长度"));
             }
             if !bot.paused && self.is_removing(&bot.folder) {
                 return Err(invalid("此目录所在的工作树正在移除"));
@@ -117,7 +116,6 @@ impl Engine {
             let configured = crate::provider::capabilities(&bot.provider).model_pick;
             if !(configured
                 || bot.instructions.is_empty()
-                    && bot.memory.is_empty()
                     && bot.model.is_empty()
                     && bot.model_source.is_none())
             {
