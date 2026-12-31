@@ -109,6 +109,64 @@ fn history_rank(j: &Journal) -> (bool, bool, bool, bool, u64, &str) {
     )
 }
 
+// Older imports omitted chat and bot ownership. Use only the exact native
+// thread on this host, leaving live status, timestamps and settings intact.
+fn repair_imports(sessions: &mut HashMap<String, Journal>) {
+    let mut closed = HashMap::<_, &Journal>::new();
+    let mut homes = HashSet::new();
+    let mut open = Vec::new();
+    for j in sessions.values_mut() {
+        if j.info.summary.status != Status::Closed {
+            let s = &j.info.summary;
+            if s.bot_home
+                && let Some(id) = &s.bot_id
+            {
+                homes.insert(id.clone());
+            }
+            open.push(j);
+            continue;
+        }
+        let s = &j.info.summary;
+        if (s.chat || s.bot_id.is_some())
+            && let Some(thread) = &j.thread
+        {
+            let source = closed.entry((&s.provider, thread)).or_insert(j);
+            if history_rank(j) > history_rank(source) {
+                *source = j;
+            }
+        }
+    }
+    let mut repairs = open
+        .into_iter()
+        .filter_map(|j| {
+            let source = *closed.get(&(&j.info.summary.provider, j.thread.as_ref()?))?;
+            Some((j, source))
+        })
+        .collect::<Vec<_>>();
+    // If multiple former homes were imported, prefer the most recent one.
+    repairs.sort_unstable_by(|(a, _), (b, _)| {
+        b.info
+            .created_at
+            .cmp(&a.info.created_at)
+            .then_with(|| b.info.summary.id.cmp(&a.info.summary.id))
+    });
+    for (j, source) in repairs {
+        let s = &mut j.info.summary;
+        let original = &source.info.summary;
+        s.chat |= original.chat;
+        if s.bot_id.is_none()
+            && let Some(id) = &original.bot_id
+        {
+            s.bot_id = Some(id.clone());
+            s.bot_name.clone_from(&original.bot_name);
+            s.bot_home = original.bot_home && homes.insert(id.clone());
+        }
+        if s.bot_id.is_some() && s.bot_id == original.bot_id && j.instructions.is_none() {
+            j.instructions.clone_from(&source.instructions);
+        }
+    }
+}
+
 fn chat_directory(root: &str) -> Result<String, Error> {
     let root = if root.is_empty() {
         helmr_protocol::default_chat_root().ok_or_else(|| invalid("Cannot locate Documents"))?
@@ -155,6 +213,7 @@ impl Engine {
         let mut operations = HashMap::new();
         let (bots, bots_enabled) = bots::load(&dir)?;
         let mut sessions = Journal::load(&dir, &mut operations)?;
+        repair_imports(&mut sessions);
         let mut runtimes = HashMap::new();
         for (key, j) in &mut sessions {
             j.info.capabilities = capabilities(&j.info.summary.provider, host.steer);
