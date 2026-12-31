@@ -1312,6 +1312,130 @@ read -r _
 }
 
 #[test]
+fn reopening_a_closed_chat_keeps_its_folder_and_returns_to_idle() {
+    let mut daemon = Daemon::new();
+    let exe = daemon.home.join("codex");
+    fs::write(daemon.home.join("config.toml"), "model = \"test-model\"\n").unwrap();
+    fs::write(&exe, r#"#!/bin/sh
+set -eu
+read -r _
+echo '{"id":1,"result":{}}'
+read -r _
+read -r request
+case "$request" in
+    *thread/list*)
+        read -r cwd < "$HELMR_HOME/chat-dir"
+        printf '{"id":2,"result":{"data":[{"id":"chat","cwd":"%s"},{"id":"other","cwd":"%s"}]}}\n' "$cwd" "$cwd"
+        exit ;;
+    *thread/start*) echo "$PWD" > "$HELMR_HOME/chat-dir"; id=chat ;;
+    *thread/resume*'"threadId":"chat"'*)
+        case "$request" in *'"developerInstructions":"Review only"'*) id=chat ;; *) exit 1 ;; esac ;;
+    *thread/resume*'"threadId":"other"'*) id=other ;;
+    *) exit 1 ;;
+esac
+printf '{"id":2,"result":{"thread":{"id":"%s","turns":[{"items":[{"type":"agentMessage","text":"previous reply"}]}]},"approvalPolicy":"on-request","sandbox":{"type":"readOnly"}}}\n' "$id"
+read -r _
+echo '{"id":3,"result":{"turn":{"id":"next"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"chat","turn":{"id":"next","status":"completed"}}}'
+read -r _
+"#).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    daemon.start();
+    let mut c = daemon.connect();
+    let bot = c.call(
+        "bot.save",
+        json!({"bot":{
+            "name":"Reviewer","provider":"codex","instructions":"Review only"
+        }}),
+    )["bots"][0]
+        .clone();
+    let first = c.call(
+        "session.create",
+        json!({"op_id":"create","provider":"codex","cwd":"","chat":{"daily":{"root":daemon.home}},
+            "bot":{"id":bot["id"],"revision":bot["revision"],"home":true},
+            "settings":{"permission_mode":"read-only"}}),
+    );
+    c.snapshot(&first["id"]);
+    c.send(&first["id"], "first", "hello");
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    c.call(
+        "session.close",
+        json!({"op_id":"close","session":first["id"]}),
+    );
+    daemon.stop();
+    daemon.start();
+    let mut c = daemon.connect();
+    let rows = c.call(
+        "provider.threads",
+        json!({"provider":"codex","folders":[first["cwd"]]}),
+    );
+    let open = |c: &mut Client, op: &str, i: usize| {
+        c.call(
+            "session.open_thread",
+            json!({"op_id":op,"handle":rows["items"][i]["handle"],"permission_mode":"read-only"}),
+        )
+    };
+    c.call("bot.enable", json!({"enabled":false}));
+    assert_eq!(
+        c.request(
+            "session.open_thread",
+            json!({
+                "op_id":"disabled","handle":rows["items"][0]["handle"]
+            })
+        )["ok"],
+        false
+    );
+    c.call("bot.enable", json!({"enabled":true}));
+    let restored = open(&mut c, "restore", 0);
+    assert_eq!(restored["chat"], true);
+    assert_eq!(restored["bot_id"], bot["id"]);
+    assert_eq!(restored["bot_name"], bot["name"]);
+    assert_eq!(restored["bot_home"], true);
+    assert_eq!(restored["cwd"], first["cwd"]);
+    let mut snap = c.snapshot(&restored["id"]);
+    if snap["info"]["status"] == "working" {
+        snap = c.event("session.snapshot");
+    }
+    assert_eq!(snap["info"]["status"], "idle");
+    assert_eq!(snap["info"]["chat"], true);
+    assert_eq!(snap["items"][0]["text"], "previous reply");
+    assert_eq!(open(&mut c, "again", 0)["id"], restored["id"]);
+    c.send(&restored["id"], "next", "continue");
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    let other = open(&mut c, "unrelated", 1);
+    assert_ne!(other["chat"], true);
+    assert!(other["bot_id"].is_null());
+    daemon.stop();
+
+    // Simulate an older import without chat or bot ownership.
+    let file = daemon
+        .home
+        .join("sessions")
+        .join(format!("{}.jsonl", restored["id"].as_str().unwrap()));
+    let log = fs::read_to_string(&file).unwrap();
+    let mut legacy = String::new();
+    for line in log.lines() {
+        let mut record: Value = serde_json::from_str(line).unwrap();
+        for key in ["chat", "bot_id", "bot_name", "bot_home"] {
+            record["info"].as_object_mut().unwrap().remove(key);
+        }
+        record.as_object_mut().unwrap().remove("instructions");
+        legacy.push_str(&record.to_string());
+        legacy.push('\n');
+    }
+    fs::write(&file, legacy).unwrap();
+    daemon.start();
+    let mut c = daemon.connect();
+    let recovered = c.snapshot(&restored["id"]);
+    assert_eq!(recovered["info"]["chat"], true);
+    assert_eq!(recovered["info"]["bot_id"], bot["id"]);
+    assert_eq!(recovered["info"]["bot_home"], true);
+    assert_eq!(recovered["info"]["status"], "idle");
+    assert_ne!(c.snapshot(&other["id"])["info"]["chat"], true);
+    daemon.stop();
+}
+
+#[test]
 fn chats_share_a_daily_directory_and_survive_restart() {
     let mut daemon = Daemon::new();
     daemon.start();
