@@ -283,6 +283,13 @@ fn replay_approval_interrupt_and_recovery() {
     let snapshot = a.snapshot(&s);
     assert_eq!(snapshot["queue"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["queue"][0]["id"], q["item_id"]);
+    assert!(
+        snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["id"] != withdraw["item_id"])
+    );
     let action = &snapshot["items"]
         .as_array()
         .unwrap()
