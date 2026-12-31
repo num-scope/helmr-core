@@ -95,6 +95,20 @@ pub struct Engine {
 
 type Reply = Result<Value, Error>;
 
+// A repaired import can have the bot ID in later records but still lack
+// instructions in its first record. Prefer a complete source when reopening.
+fn history_rank(j: &Journal) -> (bool, bool, bool, bool, u64, &str) {
+    let s = &j.info.summary;
+    (
+        s.status != Status::Closed,
+        s.bot_id.is_some(),
+        s.chat,
+        j.instructions.is_some(),
+        j.info.created_at,
+        &s.id,
+    )
+}
+
 fn chat_directory(root: &str) -> Result<String, Error> {
     let root = if root.is_empty() {
         helmr_protocol::default_chat_root().ok_or_else(|| invalid("Cannot locate Documents"))?
@@ -604,6 +618,7 @@ impl Engine {
         let mut executable = None;
         let mut input = None;
         let mut origin = None;
+        let mut previous = None;
         let mut fork_from = None;
         let cmd = if let Command::OpenThread {
             handle,
@@ -616,16 +631,23 @@ impl Engine {
             let Some(row) = self.history.lookup(&handle) else {
                 return Ok(Err(invalid("历史对话列表已过期，请重新打开 /resume")));
             };
-            if let Some(j) = self.sessions.values().find(|j| {
-                j.info.summary.status != Status::Closed
-                    && j.info.summary.provider == row.provider
-                    && j.thread.as_ref() == Some(&row.reference)
-            }) {
+            // A daily folder can also contain unrelated native threads.
+            previous = self
+                .sessions
+                .values()
+                .filter(|j| {
+                    j.info.summary.provider == row.provider
+                        && j.thread.as_ref() == Some(&row.reference)
+                })
+                .max_by_key(|j| history_rank(j));
+            if let Some(j) = previous.filter(|j| j.info.summary.status != Status::Closed) {
                 return Ok(Ok(json!(j.info)));
             }
             origin = Some((Some(row.reference), row.title));
             Command::Create {
-                chat: None,
+                chat: previous
+                    .filter(|j| j.info.summary.chat)
+                    .map(|_| ChatLocation::Existing),
                 op_id,
                 provider: row.provider,
                 cwd: row.cwd,
@@ -651,6 +673,7 @@ impl Engine {
                 return Ok(Err(unsupported()));
             }
             // A failed fork must never resume or write to its parent.
+            previous = Some(j);
             fork_from = j.thread.clone();
             origin = Some((
                 None,
@@ -698,14 +721,14 @@ impl Engine {
             cwd,
             mut model,
             mut model_source,
-            settings,
+            mut settings,
             bot,
             mut instructions,
             ..
         } = cmd
         {
             let is_chat = chat.is_some();
-            let cwd = if let Some(ChatLocation::Daily { root }) = chat {
+            let mut cwd = if let Some(ChatLocation::Daily { root }) = chat {
                 if !cwd.is_empty() {
                     return Ok(Err(invalid("daily chat conflicts with cwd")));
                 }
@@ -726,7 +749,30 @@ impl Engine {
             let mut bot_id = None;
             let mut bot_name = None;
             let mut bot_home = false;
-            if let Some(link) = bot {
+            if let Some(parent) = previous
+                && let Some(id) = &parent.info.summary.bot_id
+            {
+                let s = &parent.info.summary;
+                if !self.bots_enabled
+                    || !self
+                        .bots
+                        .iter()
+                        .any(|b| b.id == *id && !b.paused && b.provider == provider)
+                {
+                    return Ok(Err(invalid(
+                        "原机器人已停用、删除或更换智能体，无法恢复会话",
+                    )));
+                }
+                // Keep the original session's configuration, independent of the picker.
+                cwd.clone_from(&s.cwd);
+                model.clone_from(&s.model);
+                model_source.clone_from(&s.model_source);
+                settings = Some(s.settings.clone());
+                instructions.clone_from(&parent.instructions);
+                bot_id.clone_from(&s.bot_id);
+                bot_name.clone_from(&s.bot_name);
+                bot_home = s.bot_home && fork_from.is_none() && !self.has_bot_home(id);
+            } else if let Some(link) = bot {
                 let Some(b) = self
                     .bots
                     .iter()
@@ -744,12 +790,7 @@ impl Engine {
                 {
                     return Ok(Err(invalid("Bot 已暂停或启动参数不匹配")));
                 }
-                if link.home
-                    && self.sessions.values().any(|j| {
-                        let s = &j.info.summary;
-                        s.bot_home && s.bot_id.as_ref() == Some(&b.id) && s.status != Status::Closed
-                    })
-                {
+                if link.home && self.has_bot_home(&b.id) {
                     return Ok(Err(invalid("Bot 已有主对话，请从侧栏打开")));
                 }
                 bot_id = Some(b.id.clone());

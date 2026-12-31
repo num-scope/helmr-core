@@ -22,6 +22,13 @@ pub(super) fn load(dir: &Path) -> Result<(Vec<Bot>, bool)> {
 }
 
 impl Engine {
+    pub(super) fn has_bot_home(&self, id: &str) -> bool {
+        self.sessions.values().any(|j| {
+            let s = &j.info.summary;
+            s.bot_home && s.bot_id.as_deref() == Some(id) && s.status != Status::Closed
+        })
+    }
+
     pub(super) fn enable_bots(&mut self, enabled: bool) -> Reply {
         let mut bots = self.bots.clone();
         if self.bots_enabled != enabled {
