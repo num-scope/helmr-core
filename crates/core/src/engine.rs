@@ -1173,15 +1173,14 @@ impl Engine {
                     }
                 }
                 Command::CancelQueued { item_id, .. } => {
-                    if j.queue
-                        .iter()
-                        .any(|q| q.id == item_id && q.steering.is_some())
-                    {
+                    let Some(message) = j.queue.iter().find(|q| q.id == item_id) else {
+                        return Ok(Err(failure("not_queued", "该消息已离开队列")));
+                    };
+                    if message.steering.is_some() {
                         return Ok(Err(failure("busy", "正在引导，暂时无法撤回")));
                     }
-                    if !j.cancel_queued(&item_id) {
-                        return Ok(Err(failure("not_queued", "该消息已离开队列")));
-                    }
+                    // Only involuntary cancellations need a recoverable notice in the timeline.
+                    j.emit("queue.removed", json!({"item_id":item_id}));
                     json!({"item_id":item_id})
                 }
                 Command::Interrupt { .. } => {
