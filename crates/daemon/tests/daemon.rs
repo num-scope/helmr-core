@@ -222,6 +222,111 @@ impl Client {
 }
 
 #[test]
+fn claude_import_stream_and_tool_decisions_share_one_session() {
+    let mut daemon = Daemon::new();
+    let root = &daemon.home;
+    let cli = root.join("claude");
+    fs::write(root.join("settings.json"), r#"{"env":{"ANTHROPIC_MODEL":"sonnet","ANTHROPIC_AUTH_TOKEN":"PRIVATE"},"availableModels":["sonnet","opus"]}"#).unwrap();
+    let slug = root
+        .to_string_lossy()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let dir = root.join("projects").join(slug);
+    fs::create_dir_all(&dir).unwrap();
+    let reference = "cf34ab6e-bd3a-4953-bf6f-af50dce326fb";
+    let rows = [
+        json!({"type":"user","sessionId":reference,"cwd":root,"message":{"content":"Previous question"}}),
+        json!({"type":"assistant","cwd":root,"message":{"content":[{"type":"thinking","thinking":"PRIVATE"},{"type":"text","text":"Previous answer"}]}}),
+        json!({"type":"user","cwd":root,"message":{"content":[{"type":"tool_result","content":"PRIVATE"}]}}),
+        json!({"type":"custom-title","customTitle":"My chat"}),
+    ];
+    fs::write(
+        dir.join(format!("{reference}.jsonl")),
+        rows.map(|v| v.to_string()).join("\n"),
+    )
+    .unwrap();
+    fs::write(root.join("shot.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    fs::write(&cli, r#"#!/bin/sh
+set -eu
+case "$*" in *"--permission-prompt-tool stdio"*"--permission-mode default"*"--model sonnet"*"--resume cf34ab6e-bd3a-4953-bf6f-af50dce326fb"*) ;; *) exit 1 ;; esac
+read -r line
+key=$(printf '%s' "$line" | /usr/bin/sed -E 's/.*"request_id":"([^"]+)".*/\1/')
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"current_permission_mode":"default","commands":[{"name":"audit","source":"project"}]}}}\n' "$key"
+read -r line
+case "$line" in *'"media_type":"image/png"'*'"type":"image"'*) ;; *) exit 2 ;; esac
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"PRIVATE"}}}'
+echo '{"type":"control_request","request_id":"choice","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which?","multiSelect":true,"options":[{"label":"A"},{"label":"B"}]}]}}}'
+read -r answer
+case "$answer" in *'"request_id":"choice"'*'"behavior":"allow"'*'"Which?":"A, B"'*) ;; *) exit 3 ;; esac
+echo '{"type":"control_request","request_id":"write","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo hello"}}}'
+read -r answer
+case "$answer" in *'"request_id":"write"'*'"behavior":"deny"'*) ;; *) exit 4 ;; esac
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Done"}}}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Done"}]}}'
+echo '{"type":"result","subtype":"success","result":"Done"}'
+read -r _
+"#).unwrap();
+    fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let home = root.to_string_lossy().into_owned();
+    daemon.start_with(&[("CLAUDE_CONFIG_DIR", &home)]);
+    let mut c = daemon.connect();
+    let models = c.call("provider.models", json!({"provider":"claude","cwd":home}));
+    assert_eq!(models["models"][0]["id"], "sonnet");
+    assert!(!models.to_string().contains("PRIVATE"));
+    assert!(
+        !models["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "haiku")
+    );
+    let rows = c.call(
+        "provider.threads",
+        json!({"provider":"claude","folders":[home]}),
+    );
+    let row = &rows["items"][0];
+    assert_eq!(row["title"], "My chat");
+    let s = c.call(
+        "session.open_thread",
+        json!({"handle":row["handle"],"op_id":"open","permission_mode":"on-request"}),
+    )["id"]
+        .clone();
+    let mut snapshot = c.snapshot(&s);
+    if snapshot["info"]["status"] == "working" {
+        snapshot = c.event("session.snapshot");
+    }
+    assert_eq!(snapshot["items"][1]["text"], "Previous answer");
+    assert_eq!(snapshot["items"].as_array().unwrap().len(), 2);
+    let turn = c.call("message.send", json!({"mode":"start","session":s,"op_id":"run","text":"Inspect","attachments":[daemon.home.join("shot.png")]}));
+    let pending = |c: &mut Client| loop {
+        let item = c.event("item.upsert")["item"].clone();
+        assert_ne!(item["kind"], "error", "{item}");
+        if item["state"] == "pending" {
+            break item;
+        }
+    };
+    let q = pending(&mut c);
+    assert_eq!(q["kind"], "question");
+    c.call("question.answer",json!({"op_id":"reply","session":s,"action_id":q["id"],"turn_id":turn["turn_id"],"answers":{"q0":{"answers":["A","B"]}}}));
+    let a = pending(&mut c);
+    assert_eq!(a["meta"]["detail"]["input"]["command"], "echo hello");
+    c.call("approval.answer",json!({"op_id":"decline","session":s,"action_id":a["id"],"turn_id":turn["turn_id"],"decision":"decline"}));
+    assert_eq!(c.event("item.append_text")["delta"], "Done");
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    let snapshot = c.snapshot(&s);
+    assert!(!snapshot.to_string().contains("PRIVATE"));
+    assert_eq!(
+        snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["text"] == "Done")
+            .count(),
+        1
+    );
+    daemon.stop();
+}
+
+#[test]
 fn replay_approval_interrupt_and_recovery() {
     let mut daemon = Daemon::new();
     daemon.start();
@@ -1206,6 +1311,62 @@ read -r _
     assert_eq!(ready["items"].as_array().unwrap().len(), 1);
     c.send(session, "next", "hello");
     assert_eq!(c.event("turn.done")["outcome"], "completed");
+    daemon.stop();
+}
+
+#[test]
+fn codex_failed_turn_reports_only_the_final_error() {
+    let mut daemon = Daemon::new();
+    let exe = daemon.home.join("codex");
+    fs::write(daemon.home.join("config.toml"), "model = \"test-model\"\n").unwrap();
+    fs::write(&exe,r#"#!/bin/sh
+set -eu
+read -r _
+echo '{"id":1,"result":{}}'
+read -r _
+read -r _
+echo '{"id":2,"result":{"thread":{"id":"test"},"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"readOnly"}}}'
+read -r line
+echo '{"id":3,"result":{"turn":{"id":"t"}}}'
+echo '{"method":"error","params":{"threadId":"test","turnId":"other","willRetry":false,"error":{"message":"unrelated"}}}'
+echo '{"method":"error","params":{"threadId":"test","turnId":"t","willRetry":true,"error":{"message":"retrying"}}}'
+error=null
+case "$line" in
+    *missing*) ;;
+    *) echo '{"method":"error","params":{"threadId":"test","turnId":"t","willRetry":false,"error":{"message":"Quota exceeded"}}}' ;;
+esac
+case "$line" in
+    *completion*) error='{"message":"  Model not found  ","additionalDetails":"private-detail"}' ;;
+esac
+printf '{"method":"turn/completed","params":{"threadId":"test","turn":{"id":"t","status":"failed","error":%s}}}\n' "$error"
+read -r _
+"#).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    daemon.start();
+    for (case, reason) in [
+        ("completion", "Model not found"),
+        ("notification", "Quota exceeded"),
+        ("missing", "Codex turn failed"),
+    ] {
+        let mut c = daemon.connect();
+        let session = c.call(
+            "session.create",
+            json!({"op_id":case,"provider":"codex","cwd":daemon.home}),
+        )["id"]
+            .clone();
+        c.snapshot(&session);
+        c.send(&session, &format!("send-{case}"), case);
+        assert_eq!(c.event("turn.done")["outcome"], "failed");
+        let snapshot = c.snapshot(&session);
+        let errors: Vec<_> = snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["kind"] == "error")
+            .map(|item| item["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(errors, [reason]);
+    }
     daemon.stop();
 }
 
