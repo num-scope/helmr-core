@@ -262,6 +262,14 @@ fn turn_input(text: String, paths: Vec<String>) -> Vec<Value> {
     input
 }
 
+fn turn_error_message(error: &Value) -> Option<String> {
+    error["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(|message| super::limited(message, 512))
+}
+
 async fn import_history(server: &mut AppServer, sink: &Sink, thread: &str) -> Result<()> {
     let mut cursor = Value::Null;
     loop {
@@ -397,6 +405,7 @@ pub(super) async fn run(
     sink.ready(&thread).await?;
     let mut turn = None::<String>;
     let mut turn_diff = None;
+    let mut notified_error = None;
     let mut interrupt = false;
     let mut requests = HashMap::<String, (Value, bool)>::new();
     let mut starting = None;
@@ -635,24 +644,26 @@ pub(super) async fn run(
                 ))
                 .await?;
             }
+            // A terminal error notification can carry the only reason for this turn.
+            let reason = turn_error_message(&p["turn"]["error"]).or(notified_error.take());
             let (outcome, error) = match p["turn"]["status"].as_str() {
                 Some("completed") => ("completed", None),
                 Some("interrupted") => ("interrupted", None),
                 _ if continuing || compacting => {
-                    let reason = p["turn"]["error"]["message"]
-                        .as_str()
-                        .unwrap_or("操作未完成，请检查 Codex 配置");
                     sink.emit(Output::Item(
                         id(),
                         Kind::Error,
                         State::Failed,
-                        super::limited(reason, 512),
+                        reason.unwrap_or_else(|| "操作未完成，请检查 Codex 配置".into()),
                         json!({}),
                     ))
                     .await?;
                     ("interrupted", None)
                 }
-                _ => ("failed", Some("Codex turn failed".into())),
+                _ => (
+                    "failed",
+                    Some(reason.unwrap_or_else(|| "Codex turn failed".into())),
+                ),
             };
             if compacting && outcome == "completed" {
                 sink.emit(Output::Item(
@@ -670,6 +681,12 @@ pub(super) async fn run(
             interrupt = false;
             requests.clear();
             sink.emit(Output::End(outcome.into(), error)).await?;
+        } else if p["turnId"] == current && method == "error" {
+            if p["willRetry"] == false
+                && let Some(message) = turn_error_message(&p["error"])
+            {
+                notified_error = Some(message);
+            }
         } else if p["turnId"] == current && method == "turn/diff/updated" {
             // The notification replaces the previous turn diff, including a full revert.
             if let Some(diff) = p["diff"].as_str() {
