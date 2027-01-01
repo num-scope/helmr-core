@@ -1,5 +1,5 @@
 //! Discover native conversations by checkout. Opening one requires a handle issued by the daemon.
-use super::{AppServer, grok, limited, pi};
+use super::{AppServer, claude, grok, limited, pi};
 use anyhow::{Context, Result, bail, ensure};
 use helmr_protocol::{Command, Kind, MAX_TEXT};
 use serde_json::{Value, json};
@@ -41,6 +41,9 @@ impl History {
             let row = self
                 .lookup(&handle)
                 .context("列表已过期，请重新打开 /resume")?;
+            if row.provider == "claude" {
+                return Ok(preview(claude::transcript(&row.cwd, &row.reference).await?));
+            }
             ensure!(row.provider == "codex", "该智能体不提供独立预览");
             let path = agents.resolve("codex").context("找不到 Codex")?;
             let mut server = AppServer::start(path, &home, None).await?;
@@ -56,12 +59,7 @@ impl History {
                 .await?;
             let turns = page["data"].as_array_mut().context("无法预览对话")?;
             turns.reverse();
-            let mut messages = codex_messages(turns);
-            messages.drain(..messages.len().saturating_sub(8));
-            for (_, text) in &mut messages {
-                *text = limited(text, 4096);
-            }
-            return Ok(json!({"messages":messages}));
+            return Ok(preview(codex_messages(turns)));
         }
         let Command::Threads {
             provider,
@@ -115,10 +113,14 @@ impl History {
                 }
                 (std::mem::take(data), page["nextCursor"].take())
             }
-            "pi" => {
+            "claude" | "pi" => {
                 let dirs = paths.keys().cloned().collect::<HashSet<_>>();
-                tokio::task::spawn_blocking(move || pi::sessions(&dirs, cursor.as_deref()))
-                    .await??
+                let sessions = if provider == "claude" {
+                    claude::sessions
+                } else {
+                    pi::sessions
+                };
+                tokio::task::spawn_blocking(move || sessions(&dirs, cursor.as_deref())).await??
             }
             "grok" => grok::sessions(path, &home, filter.as_deref(), cursor).await?,
             _ => bail!("该智能体没有可恢复的历史记录"),
@@ -190,6 +192,14 @@ impl History {
         Ok(json!({"items":items,"cursor":next}))
     }
 }
+fn preview(mut messages: Vec<(Kind, String)>) -> Value {
+    messages.drain(..messages.len().saturating_sub(8));
+    for (_, text) in &mut messages {
+        *text = limited(text, 4096);
+    }
+    json!({"messages":messages})
+}
+
 // Never render private reasoning, tool payloads or base64 attachments as chat messages.
 pub(super) fn codex_messages(turns: &[Value]) -> Vec<(Kind, String)> {
     let mut messages = Vec::new();

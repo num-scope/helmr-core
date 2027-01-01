@@ -1,4 +1,5 @@
 //! Pi RPC. Only discovery runs without a persistent session.
+use super::activity::visible;
 use super::{Input, Output, Sink, activity, limited, write};
 use crate::{id, ipc::bounded_frame};
 use anyhow::{Context, Result, ensure};
@@ -19,21 +20,6 @@ const RPC_FRAME: usize = 28 * 1024 * 1024;
 fn prompt(text: String, paths: Vec<String>) -> Result<Value> {
     let (text, images) = super::attachments(text, paths)?;
     Ok(json!({"id":id(),"type":"prompt","message":text,"images":images}))
-}
-
-pub(super) fn visible(message: &Value) -> String {
-    let content = &message["content"];
-    if let Some(text) = content.as_str() {
-        return text.into();
-    }
-    content
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|block| block["type"] == "text")
-        .filter_map(|block| block["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("")
 }
 
 fn dialog(event: &Value) -> bool {

@@ -84,7 +84,7 @@ impl From<Value> for PiMessage {
     fn from(message: Value) -> Self {
         match message["role"].as_str() {
             Some(role @ ("user" | "assistant")) => {
-                let text = super::pi::visible(&message);
+                let text = super::activity::visible(&message);
                 let content = super::limited(&text, super::MAX_TEXT);
                 Self(serde_json::json!({"role":role, "content":content}))
             }

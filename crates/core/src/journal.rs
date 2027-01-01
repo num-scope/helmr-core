@@ -302,9 +302,9 @@ impl Journal {
         Ok(record.events)
     }
 
-    pub fn pristine_codex(&self) -> bool {
+    pub fn pristine_thread(&self) -> bool {
         let s = &self.info.summary;
-        s.provider == "codex"
+        matches!(s.provider.as_str(), "codex" | "claude")
             && s.title.is_none()
             && s.last_completed_seq.is_none()
             && self.items.is_empty()

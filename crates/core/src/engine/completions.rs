@@ -22,7 +22,7 @@ impl Engine {
         cwd: String,
         source: CompletionSource,
     ) {
-        let advertised = match &source {
+        let (advertised, complete) = match &source {
             CompletionSource::Agent {
                 session: Some(key),
                 provider,
@@ -31,18 +31,35 @@ impl Engine {
                 j.info.summary.provider == *provider && j.info.summary.cwd == cwd
             }) =>
             {
-                self.runtimes
+                let commands = self
+                    .runtimes
                     .get(key)
                     .map(|r| r.available.clone())
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                // Claude advertises its complete menu at startup. A second process could
+                // offer commands disabled by this session's read-only tool policy.
+                let complete = provider == "claude"
+                    && (!commands.is_empty()
+                        || self.sessions[key]
+                            .info
+                            .summary
+                            .settings
+                            .permission_mode
+                            .as_deref()
+                            == Some("read-only"));
+                (commands, complete)
             }
-            _ => Vec::new(),
+            _ => (Vec::new(), false),
         };
         let agents = self.agents.clone();
         tokio::spawn(async move {
-            let result = match JOBS.try_acquire() {
-                Ok(_permit) => load(cwd, source, advertised, &agents).await,
-                Err(_) => Err(failure("busy", "正在加载其他候选项，请稍后重试")),
+            let result = if complete {
+                Ok(json!(Completions::Commands(advertised)))
+            } else {
+                match JOBS.try_acquire() {
+                    Ok(_permit) => load(cwd, source, advertised, &agents).await,
+                    Err(_) => Err(failure("busy", "正在加载其他候选项，请稍后重试")),
+                }
             };
             let mut bytes = response(id.clone(), result);
             if bytes.len() > MAX_FRAME {

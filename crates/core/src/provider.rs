@@ -1,4 +1,5 @@
 mod activity;
+mod claude;
 mod codex;
 pub(crate) use codex::review;
 mod driver;

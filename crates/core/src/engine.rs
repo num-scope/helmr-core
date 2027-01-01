@@ -1016,7 +1016,7 @@ impl Engine {
                     // Rebind the same thread so native commands also see the new permissions.
                     j.info.capabilities = capabilities;
                     j.info.summary.settings.permission_mode = Some(mode);
-                    if j.pristine_codex() {
+                    if j.pristine_thread() {
                         j.thread = None;
                         j.info.capabilities.resume = false;
                     }
@@ -1124,9 +1124,9 @@ impl Engine {
                                 s.settings = next.settings.clone();
                                 s.model_source = Some(next.source.clone());
                             }
-                            // Codex persists a new thread on its first turn. An
+                            // Codex and Claude persist a thread on its first turn. An
                             // untouched draft has no native rollout to resume yet.
-                            if start && j.pristine_codex() {
+                            if start && j.pristine_thread() {
                                 j.thread = None;
                                 j.info.capabilities.resume = false;
                             }

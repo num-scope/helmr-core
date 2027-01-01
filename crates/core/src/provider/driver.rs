@@ -1,12 +1,13 @@
 //! Registration is the single allowlist for discovery, model catalogs,
 //! capability negotiation, launch and per-turn binding constraints.
-use super::{Input, Sink, codex, grok, pi};
+use super::{Input, Sink, claude, codex, grok, pi};
 use helmr_protocol::{AgentCommand, Capabilities, ModelOption, Summary, TurnOptions};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Transport {
+    Claude,
     Codex,
     Pi,
     AcpGrok,
@@ -31,6 +32,23 @@ pub(crate) const DRIVERS: &[Driver] = &[
             "read-only",
             "workspace-write",
             "auto-review",
+            "danger-full-access",
+            "native",
+        ],
+        resume: true,
+    },
+    Driver {
+        id: "claude",
+        name: "Claude Code",
+        transport: Transport::Claude,
+        catalog: crate::claude_config::models,
+        permissions: &[
+            "on-request",
+            "read-only",
+            "plan",
+            "workspace-write",
+            "auto",
+            "dont-ask",
             "danger-full-access",
             "native",
         ],
@@ -106,10 +124,11 @@ impl Driver {
         cwd: &Path,
         profile: Option<&str>,
     ) -> anyhow::Result<Vec<AgentCommand>> {
-        let data = match self.transport {
-            Transport::Codex => codex::catalog(path, cwd, profile).await?,
-            Transport::Pi => pi::commands(&path, cwd).await?,
-            Transport::AcpGrok => grok::skills(path, cwd).await?,
+        let (data, prefix) = match self.transport {
+            Transport::Claude => return claude::commands(&path, cwd).await,
+            Transport::Codex => (codex::catalog(path, cwd, profile).await?, '$'),
+            Transport::Pi => (pi::commands(&path, cwd).await?, '/'),
+            Transport::AcpGrok => (grok::skills(path, cwd).await?, '/'),
         };
         let mut commands = Vec::new();
         if self.transport == Transport::Codex {
@@ -128,12 +147,8 @@ impl Driver {
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("invalid command list"))?
         {
-            let item = match self.transport {
-                Transport::Codex => command(entry, '$', true),
-                Transport::Pi => command(entry, '/', entry["source"] == "skill"),
-                Transport::AcpGrok => command(entry, '/', true),
-            };
-            if let Some(item) = item
+            let skill = self.transport != Transport::Pi || entry["source"] == "skill";
+            if let Some(item) = command(entry, prefix, skill)
                 && seen.insert(item.invocation.clone())
             {
                 commands.push(item);
@@ -145,6 +160,7 @@ impl Driver {
 
     pub fn protocol(&self) -> &'static str {
         match self.transport {
+            Transport::Claude => "claude-stream-json",
             Transport::Codex => "codex-app-server",
             Transport::Pi => "pi-rpc",
             Transport::AcpGrok => "acp",
@@ -175,7 +191,7 @@ impl Driver {
                     && (next.settings.permission_mode.as_deref() != Some("native")
                         || s.settings.permission_mode == next.settings.permission_mode)
             }
-            Transport::AcpGrok | Transport::Pi => {
+            Transport::AcpGrok | Transport::Pi | Transport::Claude => {
                 s.settings.permission_mode == next.settings.permission_mode
             }
         }
@@ -201,6 +217,7 @@ impl Driver {
         resume: Option<String>,
     ) -> anyhow::Result<()> {
         match self.transport {
+            Transport::Claude => claude::run(sink, rx, path, summary, instructions, resume).await,
             Transport::Codex => codex::run(sink, rx, path, summary, instructions, resume).await,
             Transport::Pi => pi::run(sink, rx, path, summary, instructions, resume).await,
             Transport::AcpGrok => grok::run(sink, rx, path, summary, instructions, resume).await,

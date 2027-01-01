@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-// Pi and ACP thought events are private. Only their timing crosses the provider boundary.
+// Private thought events only contribute timing information.
 #[derive(Default)]
 pub(super) struct Progress(Option<(String, std::time::Instant)>);
 
@@ -59,6 +59,21 @@ pub(super) fn plan(key: String, entries: &Value, explanation: &str) -> Output {
     )
 }
 
+pub(super) fn visible(message: &Value) -> String {
+    let content = &message["content"];
+    if let Some(text) = content.as_str() {
+        return text.into();
+    }
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
 pub(super) fn arguments(value: &Value) -> String {
     if value.is_null() {
         return String::new();
@@ -88,11 +103,14 @@ pub(super) fn images(parts: &Value, meta: &mut Value) {
             .or_else(|| image["image_url"]["url"].as_str())
             .or_else(|| image["url"].as_str())
             .unwrap_or_default();
-        let data = image["data"].as_str().or_else(|| {
-            url.strip_prefix("data:image/")?
-                .split_once(";base64,")
-                .map(|(_, data)| data)
-        });
+        let data = image["data"]
+            .as_str()
+            .or_else(|| image["source"]["data"].as_str())
+            .or_else(|| {
+                url.strip_prefix("data:image/")?
+                    .split_once(";base64,")
+                    .map(|(_, data)| data)
+            });
         if attachments.len() >= helmr_protocol::MAX_ATTACHMENTS {
             meta["images_omitted"] = json!(true);
             break;
