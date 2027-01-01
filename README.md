@@ -12,7 +12,7 @@ The desktop package includes Core. Running `helmr` opens the app. With Core alon
 
 To build Core separately, install [rustup](https://rustup.rs/), run `cargo build --release --locked` from the repository root, and add `target/release` to your `PATH`.
 
-Set up Codex, Grok, or Pi on the host that will run your tasks. Start the service and check which agents are available.
+Set up Codex, Claude Code, Grok, or Pi on the host that will run your tasks. Start the service and check which agents are available.
 
 ```sh
 helmr daemon start
@@ -26,6 +26,7 @@ helmr provider list
 | --- | --- |
 | `helmr session list` | List local sessions |
 | `helmr session create codex .` | Create a Codex session in the current directory |
+| `helmr session create claude .` | Create a Claude Code session in the current directory |
 | `helmr --host build-server session list` | List remote sessions using the SSH alias `build-server` |
 | `helmr resources` | Inspect agent processes and memory usage |
 | `helmr daemon restart` | Restart the session engine while keeping agents running |
