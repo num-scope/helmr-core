@@ -1712,3 +1712,156 @@ fn automation_runs_and_handoff_survive_restart() {
     );
     daemon.stop();
 }
+
+#[test]
+fn antigravity_uses_live_acp_options_and_separates_questions_from_approvals() {
+    let mut daemon = Daemon::new();
+    let skill = daemon.home.join(".agents/skills/audit");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "Review the project").unwrap();
+    let cli = daemon.home.join("agy");
+    fs::write(&cli, r#"#!/bin/sh
+[ "$*" = 'acp --stdio' ] || exit 1
+if [ "$PWD" != "$HELMR_HOME" ]; then echo probe >> "$HELMR_HOME/agy-probes"; fi
+mode=auto
+model=flash
+level=low
+state() {
+ printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s","configOptions":[{"id":"model","currentValue":"%s","options":[{"value":"flash","name":"Flash"},{"value":"pro","name":"Pro"}]},{"id":"mode","currentValue":"%s","options":[{"value":"default"},{"value":"auto"}]},{"id":"thought_level","currentValue":"%s","options":[{"value":"low"},{"value":"high"}]}]}}\n' "$1" "$model" "$mode" "$level"
+}
+while IFS= read -r line; do
+ case "$line" in
+  *initialize*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}';;
+  *session/list*)
+    printf '{"jsonrpc":"2.0","id":2,"result":{"sessions":[{"sessionId":"saved","title":"Saved chat","cwd":"%s","updatedAt":"2026-11-01T00:00:00Z"}]}}\n' "$HELMR_HOME";;
+  *session/load*saved*)
+    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"history"}}}}'
+    echo '{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"model","currentValue":"flash"},{"id":"mode","currentValue":"default"}]}}';;
+  *session/new*)
+    case "$line" in
+      *'"systemPrompt":{"append":"test instructions"}'*) bot=ok;;
+    esac
+    state 2
+    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"audit"},{"name":"usage"}]}}}';;
+  *session/set_config_option*'"configId":"model"'*'"value":"pro"'*) model=pro; state 3;;
+  *session/set_config_option*'"configId":"thought_level"'*'"value":"high"'*) level=high; state 4;;
+  *session/set_config_option*'"configId":"mode"'*'"value":"default"'*) mode=default; state 5;;
+  *session/prompt*pause*) ;;
+  *session/prompt*)
+    [ "$model/$mode/$level/$bot" = "pro/default/high/ok" ] || exit 1
+    echo '{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"title":"Edit file"},"options":[{"kind":"allow_always","optionId":"persist"},{"kind":"allow_once","optionId":"once"}]}}';;
+  *'"optionId":"once"'*)
+    echo '{"jsonrpc":"2.0","id":"q","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"interaction_1","title":"Which color?"},"options":[{"kind":"allow_once","name":"Blue","optionId":"a"},{"kind":"allow_once","name":"Green","optionId":"b"}]}}';;
+  *'"optionId":"b"'*)
+    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}'
+    echo '{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn"}}';;
+  *session/cancel*) echo '{"jsonrpc":"2.0","id":7,"result":{"stopReason":"cancelled"}}';;
+  *) exit 2;;
+ esac
+done
+"#).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    daemon.start();
+    let mut c = daemon.connect();
+    let query = json!({"provider":"antigravity","cwd":daemon.home});
+    let models = c.call("provider.models", query.clone())["models"].clone();
+    assert_eq!(models[0]["id"], "flash");
+    let caps = &models[0]["controls"]["capabilities"];
+    assert_eq!(caps["images"], false);
+    assert_eq!(caps["history"], true);
+    assert!(
+        !caps["permission_modes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("plan"))
+    );
+    assert_eq!(models[1]["controls"]["needs_probe"], true);
+    assert_eq!(c.call("provider.models", query.clone())["models"], models);
+    let probes = || {
+        fs::read_to_string(daemon.home.join("agy-probes"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(probes(), 1);
+    let mut refresh = query.clone();
+    refresh["refresh"] = json!(true);
+    c.call("provider.models", refresh);
+    assert_eq!(probes(), 2);
+    let mut target = query;
+    target["model"] = json!("pro");
+    let options = c.call("provider.models", target);
+    let selected = options["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "pro")
+        .unwrap();
+    assert_eq!(
+        selected["controls"]["effort_levels"],
+        json!(["low", "high"])
+    );
+    assert_eq!(
+        c.request(
+            "session.create",
+            json!({
+                "provider":"antigravity","cwd":daemon.home,"op_id":"unsupported-mode",
+                "model":"pro","settings":{"permission_mode":"plan"}
+            })
+        )["error"]["code"],
+        "invalid_params"
+    );
+    assert_eq!(
+        models[0]["controls"]["effort_levels"],
+        json!(["low", "high"])
+    );
+    let menu = c.call(
+        "workspace.complete",
+        json!({"cwd":daemon.home,"source":{"kind":"agent","provider":"antigravity"}}),
+    );
+    assert_eq!(probes(), 4);
+    assert_eq!(menu["commands"][0]["invocation"], "/usage");
+    assert_eq!(menu["commands"][1]["invocation"], "/audit");
+    assert_eq!(menu["commands"][1]["skill"], true);
+    let session = c.call("session.create",json!({
+        "provider":"antigravity","cwd":daemon.home,"op_id":"new","instructions":"test instructions",
+        "model":"pro","model_source":models[1]["source"],"settings":{"effort":"high"}
+    }));
+    assert_eq!(session["settings"]["permission_mode"], "on-request");
+    let s = &session["id"];
+    c.snapshot(s);
+    let turn = c.send(s, "first", "check");
+    assert_eq!(c.event("item.upsert")["item"]["kind"], "user");
+    let item = c.event("item.upsert")["item"].clone();
+    assert_eq!(item["kind"], "approval", "{item}");
+    c.call("approval.answer",json!({"op_id":"accept","session":s,"action_id":item["meta"]["action_id"],"turn_id":turn["turn_id"],"decision":"accept"}));
+    let question = c.event("item.upsert")["item"].clone();
+    assert_eq!(question["kind"], "question");
+    c.call(
+        "question.answer",
+        json!({"op_id":"choose","session":s,"action_id":question["id"],
+        "turn_id":turn["turn_id"],"answers":{"answer":{"answers":["Green"]}}}),
+    );
+    assert_eq!(c.event("item.append_text")["delta"], "done");
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    let turn = c.send(s, "pause", "pause");
+    c.call(
+        "run.interrupt",
+        json!({"op_id":"stop","session":s,"turn_id":turn["turn_id"]}),
+    );
+    assert_eq!(c.event("turn.done")["outcome"], "interrupted");
+    let threads = c.call(
+        "provider.threads",
+        json!({"provider":"antigravity","folders":[daemon.home]}),
+    );
+    let opened = c.call(
+        "session.open_thread",
+        json!({"op_id":"open","handle":threads["items"][0]["handle"]}),
+    );
+    let mut history = c.snapshot(&opened["id"]);
+    if history["info"]["status"] == "working" {
+        history = c.event("session.snapshot");
+    }
+    assert_eq!(history["items"][0]["text"], "history");
+    daemon.stop();
+}
