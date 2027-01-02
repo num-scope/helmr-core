@@ -1030,6 +1030,11 @@ while IFS= read -r line; do
    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"audit"},{"name":"plan"}]}}}'
    echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","configOptions":[{"id":"reasoning_effort","currentValue":"high"}],"models":{"currentModelId":"gateway"}}}';;
   *session/prompt*pause*) ;;
+  *session/prompt*unavailable*)
+   echo '{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error","data":{"message":"  API error 404: model_not_found  ","http_status":404,"detail":"private"}}}';;
+  *session/prompt*retry*)
+   echo '{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn"}}';;
+  *session/prompt*disconnect*) exit 1;;
   *session/prompt*)
    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"ignore-this"}}}}'
    echo '{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"title":"Edit file"},"options":[{"kind":"allow_always","optionId":"persistent"},{"kind":"allow_once","optionId":"once"},{"kind":"reject_once","optionId":"no"}]}}';;
@@ -1111,6 +1116,22 @@ done
     );
     assert_eq!(c.event("turn.done")["outcome"], "interrupted");
     assert_eq!(fs::read_to_string(config).unwrap(), raw);
+
+    c.call("session.list", json!({"watch":true}));
+    c.send(&s, "third", "unavailable");
+    assert_eq!(c.event("turn.done")["outcome"], "failed");
+    let changed = c.event("session.changed");
+    assert_eq!(changed["turn_failed"], true);
+    assert_eq!(changed["summary"]["status"], "idle");
+    let after = c.snapshot(&s);
+    let error = after["items"].as_array().unwrap().last().unwrap();
+    assert_eq!(error["kind"], "error");
+    assert_eq!(error["text"], "API error 404: model_not_found");
+    c.send(&s, "fourth", "retry");
+    assert_eq!(c.event("turn.done")["outcome"], "completed");
+    c.send(&s, "fifth", "disconnect");
+    assert_eq!(c.event("turn.done")["outcome"], "failed");
+    assert_eq!(c.snapshot(&s)["info"]["status"], "failed");
 
     let rows = c.call(
         "provider.threads",
