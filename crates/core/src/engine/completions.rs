@@ -94,24 +94,36 @@ async fn load(
             extended,
             ..
         } => {
-            agents.resolve(&agent).ok_or_else(unsupported)?;
-            let result = tokio::time::timeout(
-                Duration::from_secs(8),
-                agents.commands(&agent, &cwd, profile.as_deref()),
-            )
-            .await;
-            let discovered = result
-                .map_err(|_| failure("timeout", "读取智能体命令超时"))?
-                .map_err(|_| failure("unavailable", "无法读取智能体命令和技能"));
-            let mut commands = if advertised.is_empty() {
-                discovered?
+            let mut commands = if agent == "antigravity" && !advertised.is_empty() {
+                // The running session is authoritative for its current ACP menu.
+                advertised
             } else {
-                let mut commands = discovered.unwrap_or_default();
-                commands.append(&mut advertised);
-                commands.sort_by(|a, b| a.invocation.cmp(&b.invocation));
-                commands.dedup_by(|a, b| a.invocation == b.invocation);
-                commands
+                agents.resolve(&agent).ok_or_else(unsupported)?;
+                let result = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    agents.commands(&agent, &cwd, profile.as_deref()),
+                )
+                .await;
+                let discovered = result
+                    .map_err(|_| failure("timeout", "读取智能体命令超时"))?
+                    .map_err(|_| failure("unavailable", "无法读取智能体命令和技能"));
+                if advertised.is_empty() {
+                    discovered?
+                } else {
+                    let mut commands = discovered.unwrap_or_default();
+                    commands.append(&mut advertised);
+                    commands.sort_by(|a, b| a.invocation.cmp(&b.invocation));
+                    commands.dedup_by(|a, b| a.invocation == b.invocation);
+                    commands
+                }
             };
+            if agent == "antigravity" {
+                commands = tokio::task::spawn_blocking(move || {
+                    provider::antigravity::classify(&cwd, commands)
+                })
+                .await
+                .map_err(|_| failure("unavailable", "无法读取 Antigravity 技能"))?;
+            }
             if agent == "codex" && !extended {
                 commands.retain(|c| c.skill || c.invocation == "/review");
             }

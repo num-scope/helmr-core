@@ -304,7 +304,7 @@ impl Journal {
 
     pub fn pristine_thread(&self) -> bool {
         let s = &self.info.summary;
-        matches!(s.provider.as_str(), "codex" | "claude")
+        matches!(s.provider.as_str(), "codex" | "claude" | "antigravity")
             && s.title.is_none()
             && s.last_completed_seq.is_none()
             && self.items.is_empty()

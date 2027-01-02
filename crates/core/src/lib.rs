@@ -90,10 +90,16 @@ fn agent_dirs(fallback: bool) -> Vec<PathBuf> {
 }
 
 fn executable(agent: &str, fake: bool) -> Option<PathBuf> {
-    provider::driver(agent)?;
+    let agent = provider::driver(agent)?.executable();
     #[cfg(windows)]
     return agent_dirs(!fake)
         .into_iter()
+        .chain(
+            (agent == "agy" && !fake)
+                .then(|| env::var_os("LOCALAPPDATA"))
+                .flatten()
+                .map(|root| PathBuf::from(root).join("agy").join("bin")),
+        )
         .flat_map(|dir| ["exe", "cmd", "bat"].map(|ext| dir.join(agent).with_extension(ext)))
         .find(|path| path.is_file());
     #[cfg(unix)]

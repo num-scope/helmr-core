@@ -152,7 +152,10 @@ impl Executables {
                 {
                     return Err(failure("invalid_params", "请指定绝对路径"));
                 }
-                if model.is_some() {
+                if model
+                    .as_deref()
+                    .is_some_and(|m| agent != "antigravity" || !crate::models::valid_id(m))
+                {
                     return Err(failure("invalid_params", "不支持所选模型"));
                 }
                 let driver = provider::driver(&agent).unwrap();
@@ -174,7 +177,14 @@ impl Executables {
                 .await;
                 let rows = match live {
                     Ok(Ok(Listing::Models(rows))) => rows.as_slice(),
-                    _ => &[],
+                    _ if agent != "antigravity" => &[],
+                    Err(_) => return Err(failure("timeout", "读取模型超时，请检查智能体登录状态")),
+                    _ => {
+                        return Err(failure(
+                            "models_unavailable",
+                            "无法读取 Antigravity 模型，请检查 agy 登录状态和模型选择",
+                        ));
+                    }
                 };
                 let mut models = (driver.catalog)(cwd.as_deref(), rows)
                     .map_err(|e| failure("models_unavailable", e))?;

@@ -1,6 +1,6 @@
 //! Registration is the single allowlist for discovery, model catalogs,
 //! capability negotiation, launch and per-turn binding constraints.
-use super::{Input, Sink, claude, codex, grok, pi};
+use super::{Input, Sink, acp, claude, codex, pi};
 use helmr_protocol::{AgentCommand, Capabilities, ModelOption, Summary, TurnOptions};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
@@ -11,6 +11,7 @@ enum Transport {
     Codex,
     Pi,
     AcpGrok,
+    Antigravity,
 }
 
 type Catalog = fn(Option<&str>, &[ModelOption]) -> Result<Vec<ModelOption>, &'static str>;
@@ -57,6 +58,27 @@ pub(crate) const DRIVERS: &[Driver] = &[
         resume: true,
     },
     Driver {
+        id: "antigravity",
+        name: "Antigravity",
+        transport: Transport::Antigravity,
+        catalog: |_, rows| {
+            Ok(if rows.is_empty() {
+                vec![acp::antigravity::model("default")]
+            } else {
+                rows.to_vec()
+            })
+        },
+        permissions: &[
+            "on-request",
+            "plan",
+            "workspace-write",
+            "auto",
+            "always-approve",
+            "native",
+        ],
+        resume: true,
+    },
+    Driver {
         id: "pi",
         name: "Pi",
         transport: Transport::Pi,
@@ -69,7 +91,7 @@ pub(crate) const DRIVERS: &[Driver] = &[
         id: "grok",
         name: "Grok",
         transport: Transport::AcpGrok,
-        catalog: |_, _| crate::grok_config::models(),
+        catalog: |_, rows| crate::grok_config::models(rows),
         permissions: &["on-request", "auto", "always-approve", "native"],
         resume: true,
     },
@@ -120,17 +142,25 @@ pub(super) fn command(
 }
 
 impl Driver {
+    pub fn executable(&self) -> &'static str {
+        match self.transport {
+            Transport::Antigravity => "agy",
+            _ => self.id,
+        }
+    }
+
     pub(crate) async fn probe(
         &self,
         path: PathBuf,
         cwd: &Path,
-        _target: Option<&str>,
+        target: Option<&str>,
     ) -> anyhow::Result<Vec<ModelOption>> {
         match self.transport {
             Transport::Codex => codex::models(path, cwd).await,
             Transport::Claude => claude::models(&path, cwd).await,
             Transport::Pi => pi::models(&path, cwd).await,
-            Transport::AcpGrok => Ok(Vec::new()),
+            Transport::AcpGrok => acp::grok::models(path, cwd).await,
+            Transport::Antigravity => acp::antigravity::models(path, cwd, target).await,
         }
     }
 
@@ -144,7 +174,8 @@ impl Driver {
             Transport::Claude => return claude::commands(&path, cwd).await,
             Transport::Codex => (codex::catalog(path, cwd, profile).await?, '$'),
             Transport::Pi => (pi::commands(&path, cwd).await?, '/'),
-            Transport::AcpGrok => (grok::skills(path, cwd).await?, '/'),
+            Transport::Antigravity => return acp::antigravity::commands(path, cwd).await,
+            Transport::AcpGrok => (acp::grok::skills(path, cwd).await?, '/'),
         };
         let mut commands = Vec::new();
         if self.transport == Transport::Codex {
@@ -179,7 +210,7 @@ impl Driver {
             Transport::Claude => "claude-stream-json",
             Transport::Codex => "codex-app-server",
             Transport::Pi => "pi-rpc",
-            Transport::AcpGrok => "acp",
+            Transport::AcpGrok | Transport::Antigravity => "acp",
         }
     }
     pub fn capabilities(&self) -> Capabilities {
@@ -207,12 +238,15 @@ impl Driver {
                     && (next.settings.permission_mode.as_deref() != Some("native")
                         || s.settings.permission_mode == next.settings.permission_mode)
             }
-            Transport::AcpGrok | Transport::Pi | Transport::Claude => {
+            Transport::AcpGrok | Transport::Antigravity | Transport::Pi | Transport::Claude => {
                 s.settings.permission_mode == next.settings.permission_mode
             }
         }
     }
     pub fn apply_defaults(&self, model: &ModelOption, settings: &mut helmr_protocol::RunSettings) {
+        if self.transport == Transport::Antigravity && settings.permission_mode.is_none() {
+            settings.permission_mode = Some("on-request".into());
+        }
         // Codex retains prior overrides. Explicitly reset when changing models.
         if self.transport == Transport::Codex {
             if settings.effort.is_none() {
@@ -236,7 +270,9 @@ impl Driver {
             Transport::Claude => claude::run(sink, rx, path, summary, instructions, resume).await,
             Transport::Codex => codex::run(sink, rx, path, summary, instructions, resume).await,
             Transport::Pi => pi::run(sink, rx, path, summary, instructions, resume).await,
-            Transport::AcpGrok => grok::run(sink, rx, path, summary, instructions, resume).await,
+            Transport::AcpGrok | Transport::Antigravity => {
+                acp::run(sink, rx, path, summary, instructions, resume).await
+            }
         }
     }
 }

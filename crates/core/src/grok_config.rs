@@ -26,15 +26,13 @@ struct Endpoint {
     hidden: bool,
 }
 
-pub fn models() -> Result<Vec<ModelOption>, &'static str> {
+pub fn models(live: &[ModelOption]) -> Result<Vec<ModelOption>, &'static str> {
     let home = env::var_os("GROK_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|p| p.join(".grok")))
         .filter(|p| p.is_absolute())
         .ok_or("无法定位 Grok 配置目录")?;
-    let Some(data) = read(&home.join("config.toml"), 4 * 1024 * 1024)? else {
-        return Ok(Vec::new());
-    };
+    let data = read(&home.join("config.toml"), 4 * 1024 * 1024)?.unwrap_or_default();
     let Config { models, mut model } =
         toml::from_str(&data).map_err(|_| "Grok config.toml 配置无效")?;
     if model.len() > 512 || models.allowed_models.len() > 512 {
@@ -49,6 +47,9 @@ pub fn models() -> Result<Vec<ModelOption>, &'static str> {
         if valid_id(key) && !key.contains(['*', '?', '[', ']']) {
             model.entry(key.clone()).or_default();
         }
+    }
+    for row in live {
+        model.entry(row.source.model_provider.clone()).or_default();
     }
     let mut options = Vec::new();
     for (key, endpoint) in model {
@@ -88,10 +89,19 @@ pub fn models() -> Result<Vec<ModelOption>, &'static str> {
                 .into();
             controls.default_effort = Some(value.clone());
         }
+        let remote = live.iter().find(|r| r.source.model_provider == key);
+        if let Some(row) = remote {
+            let preferred = controls.default_effort.take();
+            controls = row.controls.clone();
+            if let Some(e) = preferred.filter(|e| controls.effort_levels.contains(e)) {
+                controls.default_effort = Some(e);
+            }
+        }
         options.push(ModelOption {
             controls,
-            current: models.default == key,
-            name: id.clone(),
+            current: models.default == key
+                || (models.default.is_empty() && remote.is_some_and(|r| r.current)),
+            name: remote.map(|row| &row.name).unwrap_or(&id).clone(),
             id,
             provider_name: name,
             source: ModelSource {

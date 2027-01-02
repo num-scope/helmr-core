@@ -75,9 +75,17 @@ pub fn resolve(
     id: Option<&str>,
     source: Option<&ModelSource>,
 ) -> Result<ModelOption> {
+    // The serialized engine must never wait for an interactive CLI. Antigravity
+    // validates the exact selection against the live session before any prompt.
     let live = agents.known(agent, cwd, id);
     let driver = crate::provider::driver(agent).ok_or(UNAVAILABLE)?;
-    let models = (driver.catalog)(cwd, &live)?;
+    let id = id.or((agent == "antigravity" && source.is_none()).then_some("default"));
+    let models = match (agent, id) {
+        ("antigravity", Some(id)) if live.is_empty() && valid_id(id) => {
+            vec![crate::provider::antigravity::model(id)]
+        }
+        _ => (driver.catalog)(cwd, &live)?,
+    };
     if models.is_empty() {
         return Err("智能体本地配置中没有可用模型");
     }

@@ -1,5 +1,5 @@
 //! Discover native conversations by checkout. Opening one requires a handle issued by the daemon.
-use super::{AppServer, claude, grok, limited, pi};
+use super::{AppServer, acp, claude, limited, pi};
 use anyhow::{Context, Result, bail, ensure};
 use helmr_protocol::{Command, Kind, MAX_TEXT};
 use serde_json::{Value, json};
@@ -122,7 +122,9 @@ impl History {
                 };
                 tokio::task::spawn_blocking(move || sessions(&dirs, cursor.as_deref())).await??
             }
-            "grok" => grok::sessions(path, &home, filter.as_deref(), cursor).await?,
+            "grok" | "antigravity" => {
+                acp::sessions(&provider, path, &home, filter.as_deref(), cursor).await?
+            }
             _ => bail!("该智能体没有可恢复的历史记录"),
         };
 

@@ -459,7 +459,7 @@ impl Engine {
                 (_, "fake") => None,
                 (Mode::Read, _) => Some("read-only"),
                 (_, "codex") => Some("workspace-write"),
-                (_, "pi" | "claude") => Some("on-request"),
+                (_, "pi" | "claude" | "antigravity") => Some("on-request"),
                 _ => None,
             };
             let create = Command::Create {
