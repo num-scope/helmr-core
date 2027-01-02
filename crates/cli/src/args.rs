@@ -32,6 +32,8 @@ pub fn cli() -> Command {
         .subcommand(
             Command::new("models")
                 .about("List models supported by an installed agent")
+                .arg(arg!(--refresh "Refresh model and command discovery"))
+                .arg(arg!(--model <MODEL> "Inspect controls for an Antigravity model"))
                 .arg(arg!(<AGENT> "Agent ID from 'helmr provider list'"))
                 .arg(arg!([CWD] "Project directory on the execution host")),
         );
