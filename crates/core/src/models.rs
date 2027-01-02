@@ -35,17 +35,49 @@ pub(super) fn valid_id(s: &str) -> bool {
         && !s.contains(char::is_whitespace)
 }
 
-pub fn list(agent: &str, cwd: Option<&str>) -> Result<Vec<ModelOption>> {
-    let driver = crate::provider::driver(agent).ok_or(UNAVAILABLE)?;
-    (driver.catalog)(cwd)
+// Only copy allowlisted display fields. CLI model objects can also contain credentials.
+pub(crate) fn live_model(
+    agent: &str,
+    provider: &str,
+    id: &str,
+    name: &serde_json::Value,
+) -> Option<ModelOption> {
+    if ![provider, id]
+        .iter()
+        .all(|s| valid_id(s) && !s.starts_with('-'))
+    {
+        return None;
+    }
+    let name = name
+        .as_str()
+        .filter(|v| !v.trim().is_empty() && v.len() <= 256 && !v.contains(char::is_control))
+        .unwrap_or(id);
+    Some(ModelOption {
+        id: id.into(),
+        name: name.into(),
+        current: false,
+        source: ModelSource {
+            model_provider: provider.into(),
+            profile: None,
+        },
+        provider_name: provider.into(),
+        controls: helmr_protocol::ModelControls {
+            capabilities: Some(crate::provider::capabilities(agent)),
+            ..Default::default()
+        },
+    })
 }
+
 pub fn resolve(
+    agents: &crate::agents::Executables,
     agent: &str,
     cwd: Option<&str>,
     id: Option<&str>,
     source: Option<&ModelSource>,
 ) -> Result<ModelOption> {
-    let models = list(agent, cwd)?;
+    let live = agents.known(agent, cwd, id);
+    let driver = crate::provider::driver(agent).ok_or(UNAVAILABLE)?;
+    let models = (driver.catalog)(cwd, &live)?;
     if models.is_empty() {
         return Err("智能体本地配置中没有可用模型");
     }

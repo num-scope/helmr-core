@@ -3,6 +3,7 @@ pub use helmr_protocol as protocol;
 mod agents;
 mod claude_config;
 mod codex_config;
+mod discovery;
 mod engine;
 pub use engine::Exit;
 pub mod git;

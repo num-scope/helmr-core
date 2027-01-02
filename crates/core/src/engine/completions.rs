@@ -94,11 +94,10 @@ async fn load(
             extended,
             ..
         } => {
-            let driver = provider::driver(&agent).ok_or_else(unsupported)?;
-            let path = agents.resolve(&agent).ok_or_else(unsupported)?;
+            agents.resolve(&agent).ok_or_else(unsupported)?;
             let result = tokio::time::timeout(
                 Duration::from_secs(8),
-                driver.commands(path, Path::new(&cwd), profile.as_deref()),
+                agents.commands(&agent, &cwd, profile.as_deref()),
             )
             .await;
             let discovered = result

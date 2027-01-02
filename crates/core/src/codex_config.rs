@@ -113,6 +113,46 @@ impl Entry {
     }
 }
 
+pub fn live_controls(item: &serde_json::Value) -> helmr_protocol::ModelControls {
+    let entry = Entry {
+        supported_reasoning_levels: item["supportedReasoningEfforts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| {
+                Some(Level {
+                    effort: v["reasoningEffort"].as_str()?.into(),
+                })
+            })
+            .take(32)
+            .collect(),
+        default_reasoning_level: item["defaultReasoningEffort"].as_str().map(str::to_owned),
+        service_tiers: item["serviceTiers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| {
+                Some(Tier {
+                    id: v["id"].as_str()?.into(),
+                })
+            })
+            .take(32)
+            .collect(),
+        ..Default::default()
+    };
+    let layer = Layer {
+        service_tier: item["defaultServiceTier"].as_str().map(str::to_owned),
+        ..Default::default()
+    };
+    let mut controls = entry.controls([&layer; 3]);
+    let mut caps = crate::provider::capabilities("codex");
+    if let Some(inputs) = item["inputModalities"].as_array() {
+        caps.images = inputs.iter().any(|i| i == "image");
+    }
+    controls.capabilities = Some(caps);
+    controls
+}
+
 fn layer(path: &Path) -> Result<Layer> {
     let Some(data) = read(path, 1024 * 1024)? else {
         return Ok(Layer::default());
@@ -247,7 +287,7 @@ fn options(
     Ok(models)
 }
 
-pub fn models(cwd: Option<&str>) -> Result<Vec<ModelOption>> {
+fn config(cwd: Option<&str>) -> Result<(PathBuf, Layer, Layer)> {
     let home = env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -255,6 +295,22 @@ pub fn models(cwd: Option<&str>) -> Result<Vec<ModelOption>> {
         .ok_or(UNREADABLE)?;
     let base = layer(&home.join("config.toml"))?;
     let project = project_layer(&base, cwd)?;
+    Ok((home, base, project))
+}
+
+fn standard_catalog(base: &Layer, project: &Layer) -> bool {
+    base.model_provider.as_deref().unwrap_or("openai") == "openai"
+        && base.model_catalog_json.is_none()
+        && project.model_catalog_json.is_none()
+        && !base.model_providers.contains_key("openai")
+}
+
+pub fn can_probe(cwd: Option<&str>) -> bool {
+    config(cwd).is_ok_and(|(_, base, project)| standard_catalog(&base, &project))
+}
+
+pub fn models(cwd: Option<&str>, live: &[ModelOption]) -> Result<Vec<ModelOption>> {
+    let (home, base, project) = config(cwd)?;
     let cache = read(&home.join("models_cache.json"), 4 * 1024 * 1024)
         .ok()
         .flatten()
@@ -262,6 +318,42 @@ pub fn models(cwd: Option<&str>) -> Result<Vec<ModelOption>> {
         .map(|c| c.models)
         .unwrap_or_default();
     let mut models = options(&base, None, &Layer::default(), &project, &cache)?;
+    // The isolated app-server does not see project overrides or alternate profiles.
+    if !live.is_empty() && standard_catalog(&base, &project) {
+        let current = project.model.as_ref().or(base.model.as_ref());
+        models.retain(|m| m.current && !live.iter().any(|l| l.id == m.id));
+        for mut row in live.iter().cloned() {
+            if models.iter().any(|m| m.id == row.id) {
+                continue;
+            }
+            if let Some(id) = current {
+                row.current = id == &row.id;
+            }
+            let controls = &mut row.controls;
+            if let Some(level) = project
+                .model_reasoning_effort
+                .as_ref()
+                .or(base.model_reasoning_effort.as_ref())
+                && controls.effort_levels.contains(level)
+            {
+                controls.default_effort = Some(level.clone());
+            }
+            if !controls.service_tiers.is_empty()
+                && let Some(tier) = project.service_tier.as_ref().or(base.service_tier.as_ref())
+            {
+                controls.default_service_tier = Some(
+                    if matches!(tier.as_str(), "priority" | "fast") {
+                        "fast"
+                    } else {
+                        "standard"
+                    }
+                    .into(),
+                );
+            }
+            models.push(row);
+        }
+        models.sort_by_key(|m| !m.current);
+    }
     let mut profiles = Vec::new();
     for entry in fs::read_dir(&home).map_err(|_| UNREADABLE)? {
         let entry = entry.map_err(|_| UNREADABLE)?;

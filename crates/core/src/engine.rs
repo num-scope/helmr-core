@@ -349,6 +349,15 @@ impl Engine {
                     if !self.clients.contains_key(&key) {
                         continue;
                     }
+                    if matches!(request.command, Command::Models { .. }) {
+                        self.agents.discover(
+                            request.command,
+                            self.holder_steer,
+                            self.clients[&key].out.clone(),
+                            request.id,
+                        );
+                        continue;
+                    }
                     if let Command::InspectProviders {} = request.command {
                         self.agents
                             .inspect(self.clients[&key].out.clone(), request.id);
@@ -545,11 +554,6 @@ impl Engine {
                 Ok(json!({"restarting":true,"pid":std::process::id(),"holder_pid":self.holder_pid}))
             }
             Command::Stop {} | Command::StopIfIdle {} => Ok(json!({"stopping":true})),
-            Command::Models { provider, cwd } if self.agents.resolve(&provider).is_some() => {
-                crate::models::list(&provider, cwd.as_deref())
-                    .map(|models| json!({"models":models}))
-                    .map_err(|e| failure("models_unavailable", e))
-            }
             Command::Models { .. } => Err(unsupported()),
             Command::SetProviderPath { provider, path } => {
                 self.agents.set_path(&self.dir, provider, path)
@@ -558,7 +562,7 @@ impl Engine {
                 let mut providers = Vec::new();
                 for d in provider::DRIVERS {
                     if self.agents.resolve(d.id).is_some() {
-                        providers.push(json!({"id":d.id,"name":d.name,"protocol":d.protocol(),"model_list":true,"configured_models":true,"available":true,"capabilities":capabilities(d.id, self.holder_steer)}));
+                        providers.push(json!({"id":d.id,"name":d.name,"protocol":d.protocol(),"live_models":true,"model_list":true,"configured_models":true,"available":true,"capabilities":capabilities(d.id, self.holder_steer)}));
                     }
                 }
                 if self.fake {
@@ -872,6 +876,7 @@ impl Engine {
             }
             if capabilities.model_pick {
                 let picked = match crate::models::resolve(
+                    &self.agents,
                     &provider,
                     Some(&cwd),
                     model.as_deref(),
@@ -1118,6 +1123,7 @@ impl Engine {
                                     return Ok(Err(unsupported()));
                                 }
                                 let chosen = crate::models::resolve(
+                                    &self.agents,
                                     &s.provider,
                                     Some(&s.cwd),
                                     Some(&next.model),

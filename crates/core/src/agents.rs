@@ -17,6 +17,7 @@ use tokio::{
 
 #[derive(Clone)]
 pub(crate) struct Executables {
+    pub(crate) discovery: crate::discovery::Cache,
     paths: HashMap<String, PathBuf>,
     fake: bool,
 }
@@ -49,7 +50,11 @@ impl Executables {
             Err(e) if e.kind() == io::ErrorKind::NotFound => HashMap::new(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { paths, fake })
+        Ok(Self {
+            paths,
+            fake,
+            discovery: Default::default(),
+        })
     }
 
     pub fn resolve(&self, id: &str) -> Option<PathBuf> {
@@ -93,6 +98,7 @@ impl Executables {
         };
         save().map_err(|_| failure("storage", "Could not save agent paths"))?;
         self.paths = next;
+        self.discovery = Default::default();
         Ok(json!({}))
     }
 

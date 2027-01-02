@@ -140,6 +140,7 @@ impl Engine {
                 });
             if configured && !pausing {
                 let selected = crate::models::resolve(
+                    &self.agents,
                     &bot.provider,
                     (!bot.folder.is_empty()).then_some(bot.folder.as_str()),
                     (!bot.model.is_empty()).then_some(bot.model.as_str()),

@@ -16,13 +16,13 @@ pub(crate) fn directory() -> Result<PathBuf, &'static str> {
 }
 
 const FAMILIES: &[&str] = &["sonnet", "opus", "haiku", "fable"];
-const LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+pub(crate) const LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 fn valid(s: &str) -> bool {
     valid_id(s) && !s.starts_with('-')
 }
 
-pub fn models(cwd: Option<&str>) -> Result<Vec<ModelOption>, &'static str> {
+pub fn models(cwd: Option<&str>, live: &[ModelOption]) -> Result<Vec<ModelOption>, &'static str> {
     let mut files = vec![directory()?.join("settings.json")];
     if let Some(dir) = cwd.map(Path::new).filter(|p| p.is_absolute()) {
         let project = dir.join(".claude");
@@ -67,7 +67,9 @@ pub fn models(cwd: Option<&str>) -> Result<Vec<ModelOption>, &'static str> {
     }
     let mut ids = vec![selected.clone(), "default".into()];
     for family in FAMILIES {
-        ids.push((*family).into());
+        if live.is_empty() {
+            ids.push((*family).into());
+        }
         if let Some(id) = variable(&format!(
             "ANTHROPIC_DEFAULT_{}_MODEL",
             family.to_uppercase()
@@ -82,6 +84,7 @@ pub fn models(cwd: Option<&str>) -> Result<Vec<ModelOption>, &'static str> {
         ids.extend(keys.iter().filter_map(Value::as_str).map(str::to_owned));
     }
 
+    ids.extend(live.iter().map(|m| m.id.clone()));
     let mut models = Vec::new();
     for id in ids {
         let matches = |entry: &Value| {
@@ -94,6 +97,18 @@ pub fn models(cwd: Option<&str>) -> Result<Vec<ModelOption>, &'static str> {
             || (id != "default" && allowed.is_some_and(|keys| !keys.iter().any(matches)))
             || denied.is_some_and(|keys| keys.iter().any(matches))
         {
+            continue;
+        }
+        if models.len() >= 512 {
+            return Err("Claude Code 模型列表过长");
+        }
+        if let Some(mut row) = live.iter().find(|m| m.id == id).cloned() {
+            row.current = id == selected;
+            row.provider_name = "Anthropic".into();
+            row.controls.default_effort = effort
+                .clone()
+                .filter(|e| row.controls.effort_levels.contains(e));
+            models.push(row);
             continue;
         }
         let name = match id.as_str() {

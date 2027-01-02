@@ -102,27 +102,90 @@ fn command(path: &Path, cwd: &Path, mode: &str) -> Result<Command> {
     let mut cmd = Command::new(path);
     cmd.current_dir(cwd).args(["--mode", "rpc", "--offline"]);
     if mode != "pi-native" {
-        let tools = match mode {
-            "read-only" => "read,grep,find,ls",
-            "on-request" | "danger-full-access" => "read,grep,find,ls,edit,write,bash",
+        cmd.args(["--no-extensions", "--no-mcp", "--no-approve"]);
+        match mode {
+            "discover" => cmd.args(["--no-session", "--no-tools"]),
+            "read-only" => cmd.args(["--tools", "read,grep,find,ls"]),
+            "on-request" | "danger-full-access" => {
+                cmd.args(["--tools", "read,grep,find,ls,edit,write,bash"])
+            }
             _ => anyhow::bail!("Pi 不支持此权限模式"),
         };
-        cmd.args([
-            "--no-extensions",
-            "--no-mcp",
-            "--no-approve",
-            "--tools",
-            tools,
-        ]);
     }
     // GUI launches may not inherit the directory of the Node interpreter.
     cmd.env("PATH", std::env::join_paths(crate::agent_dirs(true))?);
     Ok(cmd)
 }
 
+pub(super) async fn models(path: &Path, cwd: &Path) -> Result<Vec<helmr_protocol::ModelOption>> {
+    let mut server = super::AppServer::launch(&mut command(path, cwd, "discover")?)?;
+    let data = rpc(
+        &mut server.stdin,
+        &mut server.stdout,
+        &mut server.buf,
+        json!({"id":id(), "type":"get_available_models"}),
+    )
+    .await?;
+    let entries = data["models"].as_array().context("missing Pi models")?;
+    ensure!(entries.len() <= 512, "Pi 模型列表过长");
+    let state = rpc(
+        &mut server.stdin,
+        &mut server.stdout,
+        &mut server.buf,
+        json!({"id":id(), "type":"get_state"}),
+    )
+    .await
+    .unwrap_or_default();
+    let levels = if state["model"]["reasoning"] == true {
+        rpc(
+            &mut server.stdin,
+            &mut server.stdout,
+            &mut server.buf,
+            json!({"id":id(),"type":"get_available_thinking_levels"}),
+        )
+        .await
+        .unwrap_or_default()
+    } else {
+        Value::Null
+    };
+    Ok(entries
+        .iter()
+        .filter_map(|item| {
+            let mut row = crate::models::live_model(
+                "pi",
+                item["provider"].as_str()?,
+                item["id"].as_str()?,
+                &item["name"],
+            )?;
+            row.current = state["model"]["id"] == row.id
+                && state["model"]["provider"] == row.source.model_provider;
+            if let Some(inputs) = item["input"].as_array() {
+                row.controls.capabilities.as_mut()?.images = inputs.iter().any(|i| i == "image");
+            }
+            if item["reasoning"] == true {
+                row.controls.effort_levels =
+                    ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+                        .into_iter()
+                        .filter(|level| {
+                            if row.current
+                                && let Some(values) = levels["levels"].as_array()
+                            {
+                                return values.iter().any(|v| v == level);
+                            }
+                            item["thinkingLevelMap"]
+                                .get(*level)
+                                .map_or(!matches!(*level, "xhigh" | "max"), |v| !v.is_null())
+                        })
+                        .map(str::to_owned)
+                        .collect();
+            }
+            Some(row)
+        })
+        .collect())
+}
+
 pub(super) async fn commands(path: &Path, cwd: &Path) -> Result<Value> {
-    let mut server =
-        super::AppServer::launch(command(path, cwd, "read-only")?.arg("--no-session"))?;
+    let mut server = super::AppServer::launch(&mut command(path, cwd, "discover")?)?;
     let mut data = rpc(
         &mut server.stdin,
         &mut server.stdout,

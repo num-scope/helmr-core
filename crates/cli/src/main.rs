@@ -148,6 +148,8 @@ fn command(name: &str, args: &ArgMatches, remote: bool) -> Result<Command> {
         "resources" => Command::Resources {},
         "providers" => Command::Providers {},
         "models" => Command::Models {
+            model: None,
+            refresh: false,
             provider: value("AGENT"),
             cwd: args
                 .get_one::<String>("CWD")

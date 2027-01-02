@@ -75,12 +75,49 @@ impl AppServer {
     }
 }
 
+pub(super) async fn models(
+    path: PathBuf,
+    cwd: &std::path::Path,
+) -> Result<Vec<helmr_protocol::ModelOption>> {
+    let mut server = AppServer::start(path, cwd, None).await?;
+    let mut rows = Vec::new();
+    let mut cursor = Value::Null;
+    for page in 0..8 {
+        let data = server
+            .request(2 + page, "model/list", json!({"limit":100,"cursor":cursor}))
+            .await?;
+        for item in data["data"].as_array().context("invalid Codex catalog")? {
+            if item["hidden"] == true {
+                continue;
+            }
+            let Some(id) = item["model"].as_str().or_else(|| item["id"].as_str()) else {
+                continue;
+            };
+            let Some(mut row) =
+                crate::models::live_model("codex", "openai", id, &item["displayName"])
+            else {
+                continue;
+            };
+            row.current = item["isDefault"] == true;
+            row.controls = crate::codex_config::live_controls(item);
+            rows.push(row);
+            ensure!(rows.len() <= 512, "Codex 模型列表过长");
+        }
+        let Some(next) = data["nextCursor"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(rows);
+        };
+        cursor = json!(next);
+    }
+    bail!("Codex 模型列表分页异常")
+}
+
 pub(super) async fn catalog(
     path: PathBuf,
     cwd: &std::path::Path,
     profile: Option<&str>,
 ) -> Result<Value> {
-    let mut server = AppServer::start(path, cwd, profile).await?;
+    let dir = tempfile::tempdir()?;
+    let mut server = AppServer::start(path, dir.path(), profile).await?;
     let mut result = server
         .request(2, "skills/list", json!({"cwds":[cwd]}))
         .await?;

@@ -139,6 +139,48 @@ pub(super) async fn commands(path: &Path, cwd: &Path) -> Result<Vec<AgentCommand
     ))
 }
 
+pub(super) async fn models(path: &Path, cwd: &Path) -> Result<Vec<helmr_protocol::ModelOption>> {
+    let mut cmd = command(path, cwd)?;
+    cmd.args([
+        "--safe-mode",
+        "--no-session-persistence",
+        "--strict-mcp-config",
+    ]);
+    let data = initialize(&mut AppServer::launch(&mut cmd)?, None).await?;
+    let entries = data["models"].as_array().context("missing Claude models")?;
+    ensure!(entries.len() <= 512, "Claude Code 模型列表过长");
+    Ok(entries
+        .iter()
+        .filter_map(|item| {
+            let mut row = crate::models::live_model(
+                "claude",
+                "anthropic",
+                item["value"].as_str()?,
+                &item["displayName"],
+            )?;
+            if item["supportsAutoMode"] == false {
+                row.controls
+                    .capabilities
+                    .as_mut()?
+                    .permission_modes
+                    .retain(|v| v != "auto");
+            }
+            if item["supportsEffort"] != false {
+                row.controls.effort_levels = item["supportedEffortLevels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|s| crate::claude_config::LEVELS.contains(s))
+                    .take(16)
+                    .map(str::to_owned)
+                    .collect();
+            }
+            Some(row)
+        })
+        .collect())
+}
+
 async fn launch(
     sink: &Sink,
     path: &Path,

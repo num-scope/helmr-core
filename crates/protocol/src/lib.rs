@@ -240,6 +240,10 @@ pub enum Command {
     Models {
         provider: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refresh: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
     },
     #[serde(rename = "work.diff")]

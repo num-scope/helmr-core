@@ -13,11 +13,13 @@ enum Transport {
     AcpGrok,
 }
 
+type Catalog = fn(Option<&str>, &[ModelOption]) -> Result<Vec<ModelOption>, &'static str>;
+
 pub(crate) struct Driver {
     pub id: &'static str,
     pub name: &'static str,
     transport: Transport,
-    pub catalog: fn(Option<&str>) -> Result<Vec<ModelOption>, &'static str>,
+    pub catalog: Catalog,
     permissions: &'static [&'static str],
     resume: bool,
 }
@@ -58,7 +60,7 @@ pub(crate) const DRIVERS: &[Driver] = &[
         id: "pi",
         name: "Pi",
         transport: Transport::Pi,
-        catalog: |_| crate::pi_config::models(),
+        catalog: |_, rows| crate::pi_config::models(rows),
         // Older desktops automatically select "native" when it is advertised.
         permissions: &["read-only", "on-request", "danger-full-access", "pi-native"],
         resume: true,
@@ -67,7 +69,7 @@ pub(crate) const DRIVERS: &[Driver] = &[
         id: "grok",
         name: "Grok",
         transport: Transport::AcpGrok,
-        catalog: |_| crate::grok_config::models(),
+        catalog: |_, _| crate::grok_config::models(),
         permissions: &["on-request", "auto", "always-approve", "native"],
         resume: true,
     },
@@ -118,6 +120,20 @@ pub(super) fn command(
 }
 
 impl Driver {
+    pub(crate) async fn probe(
+        &self,
+        path: PathBuf,
+        cwd: &Path,
+        _target: Option<&str>,
+    ) -> anyhow::Result<Vec<ModelOption>> {
+        match self.transport {
+            Transport::Codex => codex::models(path, cwd).await,
+            Transport::Claude => claude::models(&path, cwd).await,
+            Transport::Pi => pi::models(&path, cwd).await,
+            Transport::AcpGrok => Ok(Vec::new()),
+        }
+    }
+
     pub(crate) async fn commands(
         &self,
         path: PathBuf,
