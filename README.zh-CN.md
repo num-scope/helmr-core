@@ -12,7 +12,7 @@ Helmr Core 提供后台服务和 `helmr` 命令行工具，支持 macOS、Window
 
 如需单独构建 Core，请安装 [rustup](https://rustup.rs/)，在仓库根目录运行 `cargo build --release --locked`，然后将 `target/release` 加入 `PATH`。
 
-在执行任务的主机上配置 Codex、Claude Code、Grok 或 Pi，然后启动后台并检查可用的智能体。
+在执行任务的主机上配置 Codex、Claude Code、[Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp/)（`agy`）、Grok 或 Pi，然后启动后台并检查可用的智能体。
 
 ```sh
 helmr daemon start
@@ -27,6 +27,8 @@ helmr provider list
 | `helmr session list` | 列出本机会话 |
 | `helmr session create codex .` | 在当前目录创建 Codex 会话 |
 | `helmr session create claude .` | 在当前目录创建 Claude Code 会话 |
+| `helmr provider models antigravity . --refresh` | 刷新 Antigravity 的模型列表和命令缓存 |
+| `helmr session create antigravity .` | 在当前目录创建 Antigravity 会话 |
 | `helmr --host build-server session list` | 通过 SSH 别名 `build-server` 查询远程会话 |
 | `helmr resources` | 查看智能体进程和内存占用 |
 | `helmr daemon restart` | 重启会话引擎，保持智能体运行 |
