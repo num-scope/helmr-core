@@ -354,6 +354,12 @@ pub(super) async fn run(
             }
             result => result?,
         };
+        if let (Some(expected), Some(actual)) = (&model, result["model"].as_str()) {
+            ensure!(
+                expected == actual,
+                "Codex 返回的模型与选择不一致，未发送消息"
+            );
+        }
         if let Some(source) = &model_source
             && let Some(actual) = result["modelProvider"]
                 .as_str()

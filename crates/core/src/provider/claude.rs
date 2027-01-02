@@ -87,7 +87,7 @@ fn catalog(entries: &Value) -> Vec<AgentCommand> {
     commands
 }
 
-async fn initialize(server: &mut AppServer, expected: Option<&str>) -> Result<Vec<AgentCommand>> {
+async fn initialize(server: &mut AppServer, expected: Option<&str>) -> Result<Value> {
     let key = id();
     write(
         &mut server.stdin,
@@ -104,15 +104,16 @@ async fn initialize(server: &mut AppServer, expected: Option<&str>) -> Result<Ve
                     let reply = &frame["response"];
                     ensure!(reply["subtype"] == "success", "Claude Code 初始化失败");
                     let data = &reply["response"];
-                    if let (Some(want), Some(actual)) =
-                        (expected, data["current_permission_mode"].as_str())
-                    {
+                    if let Some(want) = expected {
+                        let actual = data["current_permission_mode"]
+                            .as_str()
+                            .context("Claude Code 未确认所选权限，未发送消息")?;
                         ensure!(
                             actual == want || (actual == "manual" && want == "default"),
                             "Claude Code 未应用所选权限，未发送消息"
                         );
                     }
-                    return Ok(catalog(&data["commands"]));
+                    return Ok(data.clone());
                 }
                 Some("result") => bail!("Claude Code 无法启动或恢复会话，请检查配置和原会话"),
                 Some("control_request") => tools::reject(&mut server.stdin, &frame).await?,
@@ -133,7 +134,9 @@ pub(super) async fn commands(path: &Path, cwd: &Path) -> Result<Vec<AgentCommand
         "--settings",
         r#"{"disableAllHooks":true}"#,
     ]);
-    initialize(&mut AppServer::launch(&mut cmd)?, None).await
+    Ok(catalog(
+        &initialize(&mut AppServer::launch(&mut cmd)?, None).await?["commands"],
+    ))
 }
 
 async fn launch(
@@ -189,8 +192,28 @@ async fn launch(
         server._child.id().context("Claude Code exited")?,
     ))
     .await?;
-    let commands = initialize(&mut server, mode).await?;
-    sink.emit(Output::Commands(commands)).await?;
+    let data = initialize(&mut server, mode).await?;
+    if let Some(entry) = data["models"].as_array().and_then(|models| {
+        models
+            .iter()
+            .find(|m| m["value"] == summary.model.as_deref().unwrap_or("default"))
+    }) {
+        ensure!(
+            mode != Some("auto") || entry["supportsAutoMode"] != false,
+            "Claude Code 当前模型不支持自动模式，未发送消息"
+        );
+        if let Some(effort) = &summary.settings.effort {
+            ensure!(
+                entry["supportsEffort"] != false
+                    && entry["supportedEffortLevels"]
+                        .as_array()
+                        .is_none_or(|v| v.iter().any(|x| x == effort)),
+                "Claude Code 当前模型不支持所选思考强度，未发送消息"
+            );
+        }
+    }
+    sink.emit(Output::Commands(catalog(&data["commands"])))
+        .await?;
     Ok(server)
 }
 

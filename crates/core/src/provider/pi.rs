@@ -259,6 +259,9 @@ pub(super) async fn run(
     {
         sink.ready(file).await?;
     }
+    let mut images = state["model"]["input"]
+        .as_array()
+        .is_none_or(|v| v.iter().any(|i| i == "image"));
     let mut active = false;
     let mut interrupted = false;
     let mut failed = false;
@@ -289,6 +292,7 @@ pub(super) async fn run(
                         if target!=provider || options.model!=model {
                             let changed=rpc(&mut stdin,&mut stdout,&mut buf,json!({"id":id(),"type":"set_model","provider":target,"modelId":options.model})).await?;
                             ensure!(changed["id"]==options.model && changed["provider"]==target,"Pi 切换模型失败，未发送消息");
+                            images=changed["input"].as_array().is_none_or(|v| v.iter().any(|i| i == "image"));
                             model=options.model;
                             provider=target;
                         }
@@ -298,6 +302,7 @@ pub(super) async fn run(
                             ensure!(state["thinkingLevel"]==effort,"Pi 未应用所选思考强度，未发送消息");
                         }
                     }
+                    ensure!(images || paths.is_empty(), "Pi 当前模型不支持图片，未发送消息");
                     let request=tokio::task::spawn_blocking(move||prompt(text,paths)).await??;
                         write(&mut stdin,request).await?;
                         active=true;
