@@ -437,6 +437,17 @@ fn option<'a>(state: &'a Value, name: &str) -> Option<&'a str> {
         .as_str()
 }
 
+fn prompt_error(error: &Value) -> String {
+    // Grok puts the API error in data.message and uses "Internal error" as the RPC message.
+    [&error["data"]["message"], &error["message"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|message| !message.is_empty())
+        .map(|message| limited(message, 512))
+        .unwrap_or_else(|| "智能体未正常完成请求，请检查登录和模型配置".into())
+}
+
 pub(super) async fn run(
     sink: &Sink,
     mut rx: mpsc::Receiver<Input>,
@@ -586,16 +597,26 @@ pub(super) async fn run(
                 sink.emit(Output::Resolved(pending)).await?;
             }
             let reason = msg["result"]["stopReason"].as_str();
-            let status = if t.stopping || reason == Some("cancelled") {
-                "interrupted"
-            } else if msg.get("error").is_none() && reason == Some("end_turn") {
-                "completed"
-            } else {
-                bail!("智能体未正常完成请求，请检查登录和模型配置")
+            let (outcome, error) = match (msg.get("error"), reason) {
+                _ if t.stopping || reason == Some("cancelled") => ("interrupted", None),
+                (Some(error), _) if error.is_object() => ("failed", Some(prompt_error(error))),
+                (None, Some("end_turn")) => ("completed", None),
+                (None, Some(reason)) => {
+                    let message = match reason {
+                        "max_tokens" => "已达到本轮的输出长度上限",
+                        "max_turn_requests" => "已达到本轮的请求次数上限",
+                        "refusal" => "智能体拒绝了本次请求",
+                        _ => "智能体未正常完成本次请求",
+                    };
+                    ("failed", Some(message.into()))
+                }
+                _ => bail!("智能体返回了无效的 ACP 请求结果"),
             };
             t.progress.finish(sink).await?;
-            t.finish_text(sink, "final_answer").await?;
-            sink.emit(Output::End(status.into(), None)).await?;
+            if outcome != "failed" {
+                t.finish_text(sink, "final_answer").await?;
+            }
+            sink.emit(Output::End(outcome.into(), error)).await?;
         }
     }
 }

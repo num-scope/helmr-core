@@ -460,9 +460,12 @@ impl Engine {
             Control::Ack(key.into(), b.received).send()?;
         }
         let notify = events.iter().any(|event| event.event == "session.status");
+        let turn_failed = events
+            .iter()
+            .any(|event| event.event == "turn.done" && event.data["outcome"] == "failed");
         let changed = event_bytes(&Event {
             event: "session.changed".into(),
-            data: json!({"summary":j.info.summary}),
+            data: json!({"summary":j.info.summary,"turn_failed":turn_failed}),
         });
         self.clients.retain(|_, client| {
             if client.subscriptions.contains(key)
@@ -1425,13 +1428,8 @@ impl Engine {
             }
             _ if j.info.summary.active_turn_id.is_none() => return Ok(()),
             Output::End(outcome, error) => {
-                let status = if outcome == "failed" {
-                    j.binding = None;
-                    Status::Failed
-                } else {
-                    Status::Idle
-                };
-                j.finish(&outcome, status, error);
+                // End closes one turn. Only a lost provider connection invalidates its binding.
+                j.finish(&outcome, Status::Idle, error);
                 if let Some(queued) = j.queue.first().cloned() {
                     let allowed = j.info.summary.bot_id.as_ref().is_none_or(|id| {
                         self.bots_enabled && self.bots.iter().any(|b| &b.id == id && !b.paused)
