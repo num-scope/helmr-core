@@ -146,6 +146,14 @@ impl Engine {
                     bot.model_source.as_ref(),
                 )
                 .map_err(|e| failure("model_not_configured", e))?;
+                if !bot.instructions.is_empty()
+                    && selected
+                        .controls
+                        .capabilities
+                        .is_some_and(|c| !c.instructions)
+                {
+                    return Err(unsupported());
+                }
                 if !bot.model.is_empty() {
                     bot.model_source = Some(selected.source);
                 }

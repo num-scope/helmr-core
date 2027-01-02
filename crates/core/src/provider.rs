@@ -38,7 +38,12 @@ pub enum Output {
     Process(u32),
     Continuation,
     Commands(Vec<helmr_protocol::AgentCommand>),
-    Ready { reference: String, imported: bool },
+    Ready {
+        reference: String,
+        imported: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negotiated: Option<Box<helmr_protocol::Capabilities>>,
+    },
     OpenElsewhere,
     Transcript(Vec<(Kind, String)>),
     Delta(String, Kind, String),
@@ -81,6 +86,7 @@ impl Sink {
         self.emit(Output::Ready {
             reference: reference.to_owned(),
             imported: self.importing,
+            negotiated: None,
         })
         .await
     }

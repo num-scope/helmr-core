@@ -43,6 +43,10 @@ pub struct ModelOption {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelControls {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_probe: bool,
     pub effort_levels: Vec<String>,
     pub default_effort: Option<String>,
     pub service_tiers: Vec<String>,
@@ -426,6 +430,8 @@ pub struct Capabilities {
     pub approvals: bool,
     pub questions: bool,
     pub resume: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<bool>,
     pub images: bool,
     pub steer: bool,
     pub queue: bool,

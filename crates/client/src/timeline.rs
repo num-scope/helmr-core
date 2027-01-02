@@ -13,6 +13,7 @@ pub struct Timeline {
     pub synced: bool,
     through: Option<u64>,
     pub resume: bool,
+    pub capabilities: Option<helmr_protocol::Capabilities>,
     pub interrupted: bool,
 }
 
@@ -70,6 +71,9 @@ impl Timeline {
                 if d["status"] == "working" {
                     self.interrupted = false;
                 }
+                if let Ok(caps) = serde_json::from_value(d["capabilities"].clone()) {
+                    self.capabilities = Some(caps);
+                }
                 self.can_queue = d["capabilities"]["queue"].as_bool().unwrap_or(false);
                 if let Some(resume) = d["capabilities"]["resume"].as_bool() {
                     self.resume = resume;
@@ -110,6 +114,7 @@ impl Timeline {
                 can_queue: s.info.capabilities.queue,
                 before: s.before,
                 resume: s.info.capabilities.resume,
+                capabilities: Some(s.info.capabilities),
                 synced: true,
                 ..Default::default()
             },

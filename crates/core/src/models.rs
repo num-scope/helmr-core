@@ -67,6 +67,9 @@ pub fn resolve_settings(
     model: &ModelOption,
     settings: &mut helmr_protocol::RunSettings,
 ) -> Result<()> {
+    crate::provider::driver(agent)
+        .ok_or(UNAVAILABLE)?
+        .apply_defaults(model, settings);
     let controls = &model.controls;
     if settings
         .effort
@@ -77,15 +80,15 @@ pub fn resolve_settings(
             .as_ref()
             .is_some_and(|v| !controls.service_tiers.contains(v))
         || settings.permission_mode.as_ref().is_some_and(|v| {
-            !crate::provider::capabilities(agent)
+            !controls
+                .capabilities
+                .clone()
+                .unwrap_or_else(|| crate::provider::capabilities(agent))
                 .permission_modes
                 .contains(v)
         })
     {
         return Err("当前模型或智能体不支持所选运行选项，请刷新后重选");
     }
-    crate::provider::driver(agent)
-        .ok_or(UNAVAILABLE)?
-        .apply_defaults(model, settings);
     Ok(())
 }

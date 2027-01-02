@@ -216,7 +216,10 @@ impl Engine {
         repair_imports(&mut sessions);
         let mut runtimes = HashMap::new();
         for (key, j) in &mut sessions {
-            j.info.capabilities = capabilities(&j.info.summary.provider, host.steer);
+            // Retain negotiated ACP restrictions across engine/holder handoff.
+            if j.info.capabilities.history.is_none() {
+                j.info.capabilities = capabilities(&j.info.summary.provider, host.steer);
+            }
             j.info.capabilities.resume &= j.thread.is_some();
             if matches!(j.info.summary.status, Status::Closed | Status::Failed) {
                 continue;
@@ -860,7 +863,7 @@ impl Engine {
                 instructions = (!b.instructions.is_empty()).then(|| b.instructions.clone());
             }
             let mut settings = settings.unwrap_or_default();
-            let capabilities = capabilities(&provider, self.holder_steer);
+            let mut capabilities = capabilities(&provider, self.holder_steer);
             if (model.is_some() || model_source.is_some() || settings != Default::default())
                 && !capabilities.model_pick
                 || instructions.is_some() && !capabilities.instructions
@@ -879,6 +882,13 @@ impl Engine {
                 };
                 if let Err(e) = crate::models::resolve_settings(&provider, &picked, &mut settings) {
                     return Ok(Err(invalid(e)));
+                }
+                if let Some(live) = picked.controls.capabilities {
+                    capabilities = live;
+                    capabilities.steer &= self.holder_steer;
+                    if instructions.is_some() && !capabilities.instructions {
+                        return Ok(Err(unsupported()));
+                    }
                 }
                 model = Some(picked.id);
                 model_source = Some(picked.source);
@@ -997,7 +1007,7 @@ impl Engine {
                         return Ok(Err(failure("not_idle", "请在本轮结束后修改权限")));
                     }
                     let agent = &j.info.summary.provider;
-                    let capabilities = capabilities(agent, self.holder_steer);
+                    let capabilities = &j.info.capabilities;
                     if !capabilities.permission_change
                         || !capabilities.permission_modes.contains(&mode)
                     {
@@ -1014,7 +1024,6 @@ impl Engine {
                         )));
                     }
                     // Rebind the same thread so native commands also see the new permissions.
-                    j.info.capabilities = capabilities;
                     j.info.summary.settings.permission_mode = Some(mode);
                     if j.pristine_thread() {
                         j.thread = None;
@@ -1044,7 +1053,10 @@ impl Engine {
                     if (text.trim().is_empty() && attachments.is_empty()) || text.len() > MAX_TEXT {
                         return Ok(Err(invalid("invalid text length")));
                     }
-                    if !attachments.is_empty() && !j.info.capabilities.images {
+                    if !attachments.is_empty()
+                        && !j.info.capabilities.images
+                        && (mode != "start" || options.is_none())
+                    {
                         return Ok(Err(unsupported()));
                     }
                     if j.info.summary.provider == "codex"
@@ -1116,7 +1128,18 @@ impl Engine {
                                         &s.provider,
                                         &picked,
                                         &mut next.settings,
-                                    )
+                                    )?;
+                                    let mut effective = picked
+                                        .controls
+                                        .capabilities
+                                        .unwrap_or_else(|| j.info.capabilities.clone());
+                                    effective.steer &= self.holder_steer;
+                                    effective.resume &= j.info.capabilities.resume;
+                                    if !attachments.is_empty() && !effective.images {
+                                        return Err("所选模型不支持图片");
+                                    }
+                                    j.info.capabilities = effective;
+                                    Ok(())
                                 }) {
                                     return Ok(Err(invalid(e)));
                                 }
@@ -1124,7 +1147,7 @@ impl Engine {
                                 s.settings = next.settings.clone();
                                 s.model_source = Some(next.source.clone());
                             }
-                            // Codex and Claude persist a thread on its first turn. An
+                            // Some providers persist a thread only on its first turn. An
                             // untouched draft has no native rollout to resume yet.
                             if start && j.pristine_thread() {
                                 j.thread = None;
@@ -1250,7 +1273,7 @@ impl Engine {
                     if status != Status::Failed
                         || j.thread.is_none()
                         || executable.is_none()
-                        || !provider::capabilities(agent).resume
+                        || !j.info.capabilities.resume
                     {
                         return Ok(Err(unsupported()));
                     }
@@ -1367,10 +1390,16 @@ impl Engine {
             Output::Ready {
                 reference,
                 imported,
+                negotiated,
             } => {
                 j.info.summary.open_elsewhere = false;
                 j.thread = Some(reference);
-                j.info.capabilities.resume = true;
+                if let Some(caps) = negotiated {
+                    j.info.capabilities = *caps;
+                    j.info.capabilities.steer &= self.holder_steer;
+                } else {
+                    j.info.capabilities.resume = true;
+                }
                 if j.info.summary.status == Status::Working
                     && j.info.summary.active_turn_id.is_none()
                 {
